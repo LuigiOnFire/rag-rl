@@ -29,6 +29,7 @@ export PYSERINI_CACHE=/scratch.hpc/$USER/.cache/pyserini
 mkdir -p $PYSERINI_CACHE
 export APPTAINERENV_PYSERINI_CACHE=/scratch.hpc/$USER/.cache/pyserini
 
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 # If no arguments are passed to sbatch, default to launching the v10 mixed-dataset run
 if [ $# -eq 0 ]; then

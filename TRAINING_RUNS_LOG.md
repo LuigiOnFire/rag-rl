@@ -595,43 +595,176 @@ sbatch hpc/run_05_train_grpo.sbatch \
   --gradient_accum 8 \
   --datasets hotpot
 
-  ## Phase 12 (v12): Optimizer/Trust-Region Recalibration, Standalone Pareto Eval & Mixed-Dataset Transfer
+## Phase 12 (v12): Optimizer/Trust-Region Recalibration, Standalone Pareto Eval & Mixed-Dataset Transfer
 
 ### Motivation & Experimental Design
-In **Phase 11 (v11)**, Bellman causal return-to-go ($G_{i,t} = 1.0 - \lambda_J \sum_{k=t}^{T_i - 1} J_{i,k}$) and depth-aligned Dr. GRPO baselines ($A_{i,t} = G_{i,t} - \bar{G}_t$) eliminated mid-training pruning collapses on HotpotQA, sustaining 59.3% mean `eval/accuracy` on `v11-lr5e6` (holding 60.0%–65.0% from `step_100` through `step_650`) and 58.0% mean `eval/accuracy` on `v11-lr2e6` (peaking at 65.0% at `step_300`, `step_350`, and `step_700`)[cite: 1].
+In **Phase 11 (v11)**, Bellman causal return-to-go ($G_{i,t} = 1.0 - \lambda_J \sum_{k=t}^{T_i - 1} J_{i,k}$) and depth-aligned Dr. GRPO baselines ($A_{i,t} = G_{i,t} - \bar{G}_t$) eliminated mid-training pruning collapses on HotpotQA, sustaining 59.3% mean `eval/accuracy` on `v11-lr5e6` (Step 714) and 58.0% mean `eval/accuracy` on `v11-lr2e6` (Step 750). *(Note: Although labeled `2e5` in their run names, both `v11` runs executed with `--joule_lambda 2.0e-6`.)*
 
-**Phase 12 (v12)** builds on those checkpoints in two stages:
-1. **Stage 12A — Standalone $N=200$ Pareto Selection (`06_eval_checkpoints.py`):** Evaluates top `v11` checkpoints on the deterministic $N=200$ (`seed=42`) HotpotQA validation split to measure exact mean/median Joules, step counts, and action distributions against the `v9-cond-2e5` Pareto knee (`50.5%` accuracy @ `1,939.5 J`, `5.37` avg steps)[cite: 1].
-2. **Stage 12B — Recalibrated Policy Optimization & Phase 2 Mixed-Dataset Transfer (`hotpot,squad,nq`, `--no-force-trajectory`):** Resumes from the top `v11` checkpoint(s) with tightened trust-region/optimizer controls and organic 4-rollout sampling (`forced_first_action = None`) across an equal mixture of multi-hop (`hotpot`) and single-hop (`squad`, `nq`) queries so the router learns single-hop escalation suppression without forgetting multi-hop decomposition[cite: 1].
+**Phase 12 (v12)** launches fresh from the SFT prior (`models/green-rag-sft-v1`, Steps `0 -> 1000`) on `hotpot` as a direct, apples-to-apples ablation against `v11`[cite: 1] to test whether **fully organic 4-rollout exploration (`--no-force-trajectory`)** paired with tighter trust-region and optimizer controls matches or exceeds forced-$g=0$ training without forcing artificial decomposition trajectories.
 
 ### Code & Hyperparameter Recalibrations (`05_train_grpo.py`)
-* **Learning Rate & Linear Warmup (`LambdaLR`):** Dropped peak `--learning_rate` from `5.0e-6` / `2.0e-6` to `1.0e-6` with a **40-step linear warmup** (`LambdaLR`) to prevent early optimizer shock when transitioning to organic mixed-dataset rollouts.
-* **KL Coefficient & Tighter PPO Clipping:** Lowered `--kl_coef` from `0.01` to `0.0015` (with `0.001` as a secondary sweep point) so KL prevents vocabulary/logit drift without outbidding the energy reward signal, while tightening `CLIP_EPS` from `0.2` to `0.1` to bound single-step policy ratio updates.
-* **Effective Batch Size (`--gradient_accum 8`):** Set `--gradient_accum 8` (up from the `4` default—`16` questions / `64` trajectories per optimizer step at `BATCH_SIZE = 2`, `NUM_GENERATIONS = 4`) to cut batch-level multi-hop variance in half[cite: 1].
-* **Tighter Gradient Norm Clipping:** Applied `torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)` immediately before `optimizer.step()` (tightened from `1.0`) to damp occasional high-variance multi-hop gradient spikes[cite: 1].
-* **Phase 2 Workload & Rollout Mode:** Enabled `--datasets hotpot,squad,nq` (equal `1/3` sampling weights) and `--no-force-trajectory` (symmetric 4-rollout Dr. GRPO advantage normalization in `grpo_loss`)[cite: 1].
+* **Learning Rate & Linear Warmup (`LambdaLR`):** Lowered `--learning_rate` from `5.0e-6` / `2.0e-6` to `1.0e-6` with an active **40-optimizer-step linear warmup** (`LambdaLR`, spanning the first `320` training steps at `gradient_accum = 8`) to stabilize early organic rollouts out of the SFT basin.
+* **KL Coefficient & Tighter PPO Clipping:** Lowered `--kl_coef` from `0.01` to `0.0015` (with `0.001` as a secondary sweep point) so KL prevents vocabulary/logit drift without outbidding the energy signal, and tightened `CLIP_EPS` from `0.2` to `0.1` for the 9-action categorical head.
+* **Effective Batch Size (`--gradient_accum 8`):** Kept `--gradient_accum 8` (`16` questions / `64` trajectories per optimizer step at `BATCH_SIZE = 2`, `NUM_GENERATIONS = 4`) to damp batch-level multi-hop variance[cite: 1].
+* **Tighter Gradient Norm Clipping:** Tightened `torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)` immediately before `optimizer.step()` (down from `1.0`) to suppress high-variance multi-hop gradient spikes[cite: 1].
+* **Matched Energy Penalty (`--joule_lambda 2.0e-6`):** Matches the actual `--joule_lambda 2.0e-6` value used in `v11` for an exact apples-to-apples comparison on HotpotQA.
 
-# Primary v12 Run: lr=1.0e-6 (40-step warmup), kl_coef=0.0015, clip_eps=0.1, grad_accum=8, max_norm=0.5
+# Slot 1: Conservative Recalibrated Organic Baseline (lr=1.0e-6, kl_coef=0.0015)
 sbatch hpc/run_05_train_grpo.sbatch \
-  --run_name greenrag-grpo-v12-mixed-2e5-lr1e6-kl15e4 \
-  --output_dir models/greenrag-grpo-v12-mixed-2e5-lr1e6-kl15e4 \
+  --run_name greenrag-grpo-v12-organic-2e6-lr1e6-kl15e4 \
+  --output_dir models/greenrag-grpo-v12-organic-2e6-lr1e6-kl15e4 \
+  --start_step 0 \
   --total_steps 1000 \
-  --joule_lambda 2.0e-5 \
+  --joule_lambda 2.0e-6 \
   --learning_rate 1.0e-6 \
   --kl_coef 0.0015 \
   --gradient_accum 8 \
-  --datasets hotpot,squad,nq \
-  --no-force-trajectory
+  --datasets hotpot
 
-# Secondary KL Sensitivity Check: kl_coef=0.001
+# Slot 2: Faster Escape LR Check (lr=2.0e-6, kl_coef=0.0015 — matches v11-lr2e6 step size)
 sbatch hpc/run_05_train_grpo.sbatch \
-  --run_name greenrag-grpo-v12-mixed-2e5-lr1e6-kl1e3 \
-  --output_dir models/greenrag-grpo-v12-mixed-2e5-lr1e6-kl1e3 \
-  --start_step 650 \
+  --run_name greenrag-grpo-v12-organic-2e6-lr2e6-kl15e4 \
+  --output_dir models/greenrag-grpo-v12-organic-2e6-lr2e6-kl15e4 \
+  --start_step 0 \
   --total_steps 1000 \
-  --joule_lambda 2.0e-5 \
-  --learning_rate 1.0e-6 \
-  --kl_coef 0.001 \
+  --joule_lambda 2.0e-6 \
+  --learning_rate 2.0e-6 \
+  --kl_coef 0.0015 \
   --gradient_accum 8 \
-  --datasets hotpot,squad,nq \
-  --no-force-trajectory
+  --datasets hotpot
+
+# Resume slot 1
+sbatch hpc/run_05_train_grpo.sbatch \
+  --run_name greenrag-grpo-v12-organic-2e6-lr1e6-kl15e4 \
+  --resume_from models/greenrag-grpo-v12-organic-2e6-lr1e6-kl15e4/step_500 \
+  --output_dir models/greenrag-grpo-v12-organic-2e6-lr1e6-kl15e4 \
+  --start_step 500 \
+  --total_steps 1000 \
+  --joule_lambda 2.0e-6 \
+  --learning_rate 1.0e-6 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --datasets hotpot
+
+# LR 1e-6 was slow, running 5e-7 to confirm it's too slow
+sbatch hpc/run_05_train_grpo.sbatch \
+  --run_name greenrag-grpo-v12-organic-2e6-lr5e7-kl15e4 \
+  --output_dir models/greenrag-grpo-v12-organic-2e6-lr5e7-kl15e4 \
+  --start_step 0 \
+  --total_steps 1000 \
+  --joule_lambda 2.0e-6 \
+  --learning_rate 5.0e-7 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --datasets hotpot
+
+
+## Phase 13 (v13): Warmup + Cosine Decay Schedule & Three-Point $\lambda_J$ Pareto Sweep
+
+### Motivation & Code Changes
+Building on **v12**'s stability under tighter trust-region bounds (`CLIP_EPS = 0.1`, `max_norm = 0.5`, `kl_coef = 0.0015`, `gradient_accum = 8`), **v13** replaces the slow 40-update (320-step) ramp with a faster warmup + cosine decay schedule, hardens parallel rollout execution against OOMs and multi-corpus collisions, and sweeps `--joule_lambda` across three regimes (`2e-6`, `7e-6`, `5e-5`) to map the accuracy–energy Pareto frontier:
+
+1. **Warmup + Cosine Decay Scheduler (`05_train_grpo.py`):** Added `--min_lr` (`5.0e-7`) and `--warmup_updates` (`12` optimizer updates = `96` training steps at `gradient_accum = 8`) to `LambdaLR`, ramping linearly from `min_lr` to peak `--learning_rate` (`1.5e-6`) before decaying smoothly via cosine annealing back to `min_lr` by `total_steps`.
+2. **Lockstep Micro-Batched Parallel Rollouts (`05_train_grpo.py`):** Replaced sequential trajectory rollouts with `rollout_batch_parallel`, running all $B \times G = 8$ rollouts per step in lockstep with micro-batched left-padded forward passes (`logits_to_keep=1`, `use_cache=False`), concurrent `ThreadPoolExecutor` environment transitions (`max_workers=8`), and per-rollout `lockstep_engines` to prevent corpus race conditions in mixed-dataset training.
+3. **Deterministic Evaluation & Dataset Tagging (`src/data/loader.py`, `src/data/hotpot.py`, `src/env/state.py`):** Propagated `seed=42` into `MixedStreamer` and `HotpotQAStreamer.stream()` so the 20-question validation draw is identical across runs and machines, and added `"dataset"` tagging on streamed samples and `GreenState` in preparation for Phase 2 (`hotpot,squad,nq`).
+
+### Phase 13A Launch Commands (`SFT -> Step 1000`, HotpotQA, Forced-$g=0$)
+
+| Run | `--joule_lambda` | Penalty on 5,000 J Decompose | Penalty on 667 J `[2 -> 1]` | Role |
+| :--- | :---: | :---: | :---: | :--- |
+| `v13-p1-hotpot-lr15e6-jl2e6-cos` | `2.0e-6` | `-0.010` | `-0.0013` | Low penalty (`v11`/`v12` $\lambda_J$ anchor) |
+| `v13-p1-hotpot-lr15e6-jl7e6-cos` | `7.0e-6` | `-0.035` | `-0.0047` | Medium penalty (`3.5×` pruning pressure) |
+| `v13-p1-hotpot-lr15e6-jl5e5-cos` | `5.0e-5` | `-0.250` | `-0.0333` | High penalty (`25×` aggressive early-exit pressure) |
+
+
+# 1. Large penalty (5e-5)
+sbatch hpc/run_05_train_grpo.sbatch \
+  --run_name greenrag-grpo-v13-p1-hotpot-lr15e6-jl5e5-cos \
+  --output_dir models/greenrag-grpo-v13-p1-hotpot-lr15e6-jl5e5-cos \
+  --start_step 0 \
+  --total_steps 1000 \
+  --joule_lambda 5e-5 \
+  --learning_rate 1.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --datasets hotpot
+
+# 2. Medium penalty (7e-6)
+sbatch hpc/run_05_train_grpo.sbatch \
+  --run_name greenrag-grpo-v13-p1-hotpot-lr15e6-jl7e6-cos \
+  --output_dir models/greenrag-grpo-v13-p1-hotpot-lr15e6-jl7e6-cos \
+  --start_step 0 \
+  --total_steps 1000 \
+  --joule_lambda 7e-6 \
+  --learning_rate 1.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --datasets hotpot
+
+# 3. Small penalty (2e-6)
+sbatch hpc/run_05_train_grpo.sbatch \
+  --run_name greenrag-grpo-v13-p1-hotpot-lr15e6-jl2e6-cos \
+  --output_dir models/greenrag-grpo-v13-p1-hotpot-lr15e6-jl2e6-cos \
+  --start_step 0 \
+  --total_steps 1000 \
+  --joule_lambda 2e-6 \
+  --learning_rate 1.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --datasets hotpot
+
+## Phase 2
+# 1. Primary Phase 2 Candidate (7.0e-6) — resumes from jl7e6/step_1000
+# 1. Large penalty (5e-5) — continues from p1-jl5e5/step_1000
+sbatch hpc/run_05_train_grpo.sbatch \
+--run_name greenrag-grpo-v13-p2-mixed-lr15e6-jl5e5-cos \
+--resume_from models/greenrag-grpo-v13-p1-hotpot-lr15e6-jl5e5-cos/step_1000 \
+--output_dir models/greenrag-grpo-v13-p2-mixed-lr15e6-jl5e5-cos \
+--start_step 1000 \
+--total_steps 2000 \
+--joule_lambda 5e-5 \
+--learning_rate 1.5e-6 \
+--min_lr 5.0e-7 \
+--warmup_updates 12 \
+--kl_coef 0.0015 \
+--gradient_accum 8 \
+--datasets hotpot,squad,nq \
+--no-force-trajectory
+
+# 2. Medium penalty (7e-6) — continues from p1-jl7e6/step_1000
+sbatch hpc/run_05_train_grpo.sbatch \
+--run_name greenrag-grpo-v13-p2-mixed-lr15e6-jl7e6-cos \
+--resume_from models/greenrag-grpo-v13-p1-hotpot-lr15e6-jl7e6-cos/step_1000 \
+--output_dir models/greenrag-grpo-v13-p2-mixed-lr15e6-jl7e6-cos \
+--start_step 1000 \
+--total_steps 2000 \
+--joule_lambda 7e-6 \
+--learning_rate 1.5e-6 \
+--min_lr 5.0e-7 \
+--warmup_updates 12 \
+--kl_coef 0.0015 \
+--gradient_accum 8 \
+--datasets hotpot,squad,nq \
+--no-force-trajectory
+
+# 3. Small penalty (2e-6) — continues from p1-jl2e6/step_1000
+sbatch hpc/run_05_train_grpo.sbatch \
+--run_name greenrag-grpo-v13-p2-mixed-lr15e6-jl2e6-cos \
+--resume_from models/greenrag-grpo-v13-p1-hotpot-lr15e6-jl2e6-cos/step_1000 \
+--output_dir models/greenrag-grpo-v13-p2-mixed-lr15e6-jl2e6-cos \
+--start_step 1000 \
+--total_steps 2000 \
+--joule_lambda 2e-6 \
+--learning_rate 1.5e-6 \
+--min_lr 5.0e-7 \
+--warmup_updates 12 \
+--kl_coef 0.0015 \
+--gradient_accum 8 \
+--datasets hotpot,squad,nq \
+--no-force-trajectory

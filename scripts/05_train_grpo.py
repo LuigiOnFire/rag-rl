@@ -11,6 +11,7 @@ import logging
 import random
 import argparse
 import numpy as np
+import math
 from typing import List, Tuple, Optional, Dict, Any
 
 import torch
@@ -266,7 +267,8 @@ def sample_action(
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
     with torch.no_grad():
-        logits = model(**inputs).logits[0, -1, :]
+        # added logits_to_keep = 1 and use_cache=False to combat oom problems
+        logits = model(**inputs, logits_to_keep=1, use_cache=False).logits[0, -1, :]
         action_tokens = get_action_token_tensor(tokenizer, logits.device)
         action_logits = logits[action_tokens].float()  # Shape: [9]
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
@@ -343,7 +345,7 @@ def rollout_one_trajectory(
 def rollout_batch_parallel(
     model,
     tokenizer,
-    engine: GreenEngine,
+    engines: List[GreenEngine],
     initial_states: List[GreenState],
     forced_root_actions: List[Optional[int]],
     device: torch.device,
@@ -368,11 +370,25 @@ def rollout_batch_parallel(
 
             prompts = [format_state_for_prompt(states[i]) + " Action: " for i in active_idxs]
             masks = torch.stack([get_valid_action_mask(states[i], device) for i in active_idxs])
-            inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
 
-            # 1. Single batched forward pass on L40S for all active rollouts
+            # also heavily modified to avoid OOM issues on the L40s
+            # Micro-batched forward pass (avoids OOM when prompts grow >3k tokens)
             with torch.no_grad():
-                logits = model(**inputs).logits[:, -1, :]  # Left-padded: final token is next-token position
+                logits_chunks = []
+                for start_idx in range(0, len(prompts), 4):
+                    chunk_inputs = tokenizer(
+                        prompts[start_idx:start_idx + 4],
+                        return_tensors="pt",
+                        padding=True,
+                    ).to(device)
+                    chunk_logits = model(
+                        **chunk_inputs,
+                        logits_to_keep=1,
+                        use_cache=False,
+                    ).logits[:, -1, :]  # Left-padded: final token is next-token position
+                    logits_chunks.append(chunk_logits)
+
+                logits = torch.cat(logits_chunks, dim=0)
                 action_tokens = get_action_token_tensor(tokenizer, device)
                 action_logits = logits[:, action_tokens].float()
                 action_logits = action_logits.masked_fill(~masks, -1e9)
@@ -398,7 +414,7 @@ def rollout_batch_parallel(
                     "valid_mask": masks[row].cpu(),
                     "prev_joules": float(states[idx].get("total_joules", 0.0)),
                 })
-                futures[idx] = pool.submit(engine.step, states[idx], act_id)
+                futures[idx] = pool.submit(engines[idx].step, states[idx], act_id)
 
             for idx, fut in futures.items():
                 try:
@@ -490,7 +506,8 @@ def grpo_loss(
             model.set_adapter("reference")
             model.eval()
             with torch.no_grad():
-                ref_out = model(**inputs).logits[0, -1, :]
+                # added logits_to_keep = 1 and use_cache = false due to oom issues on l40s
+                ref_out = model(**inputs, logits_to_keep=1, use_cache=False).logits[0, -1, :]
                 action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
                 ref_logits = ref_out[action_tokens].float()
                 ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
@@ -499,7 +516,8 @@ def grpo_loss(
             # 2. Active Model Log-probs (Trainable Policy)
             model.set_adapter("active_rl")
             model.train()
-            active_out = model(**inputs).logits[0, -1, :]
+            # added logits_to_keep = 1 and use_cache = false due to oom issues on l40s
+            active_out = model(**inputs, logits_to_keep=1, use_cache=False).logits[0, -1, :]
             active_logits = active_out[action_tokens].float()
             active_logits = active_logits.masked_fill(~valid_mask, -1e9)
             active_log_probs = F.log_softmax(active_logits, dim=-1)
@@ -522,12 +540,17 @@ def grpo_loss(
             total_loss += (pg_loss.item() + kl_loss.item()) / len(traj)
             total_kl += kl.item() / len(traj)
 
+            # free up memory
+            del inputs, ref_out, active_out
+
     return total_loss / num_valid, total_kl / num_valid
 
 def main():
     parser = argparse.ArgumentParser(description="GRPO Training for GreenRAG")
     parser.add_argument("--learning_rate", type=float, default=1.0e-6)
     parser.add_argument("--kl_coef", type=float, default=0.0015)
+    parser.add_argument("--min_lr", type=float, default=5.0e-7, help="Start/terminal floor LR for warmup and cosine decay")
+    parser.add_argument("--warmup_updates", type=int, default=12, help="Optimizer updates for linear warmup (12 updates = 96 steps at grad_accum=8)")
     parser.add_argument("--danger_pay_base", type=float, default=0.10)
     parser.add_argument("--run_name", type=str, default="greenrag-grpo-baseline")
     parser.add_argument("--output_dir", type=str, default="models/green-rag-grpo-baseline")
@@ -587,22 +610,37 @@ def main():
 
     model.set_adapter("active_rl")
     optimizer = AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=args.learning_rate)
-    if args.start_step > 0:
-        warmup_scheduler = LambdaLR(optimizer, lr_lambda=lambda _: 1.0)
-    else:
-        warmup_scheduler = LambdaLR(
-            optimizer,
-            lr_lambda=lambda update: min(1.0, (update + 1) / 40.0),
-        )
 
-    retriever = GlobalRetriever.get_instance(corpus_type="fullwiki", index_type="hnsw")
-    engine = GreenEngine(retriever=retriever, offline_energy=True)
+    total_updates = max(1, (args.total_steps - args.start_step) // args.gradient_accum)
+    warmup_updates = 0 if args.start_step > 0 else min(args.warmup_updates, total_updates // 2)
+    min_lr_ratio = min(1.0, args.min_lr / max(args.learning_rate, 1e-12))
+
+    def lr_lambda(current_update: int) -> float:
+        if warmup_updates > 0 and current_update < warmup_updates:
+            alpha = current_update / float(warmup_updates)
+            return min_lr_ratio + (1.0 - min_lr_ratio) * alpha
+        decay_steps = max(1, total_updates - warmup_updates)
+        progress = min(1.0, max(0.0, (current_update - warmup_updates) / float(decay_steps)))
+        cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine_decay
+
+    scheduler = LambdaLR(optimizer, lr_lambda)
+
 
     # 1. Initialize training data stream
     dataset_list = [d.strip() for d in args.datasets.split(",") if d.strip()]
     configs = {}
     for d in dataset_list:
         configs[d] = {"setting": "fullwiki", "split": "train"} if d == "hotpot" else {"split": "train"}
+
+    # Initialize corpus-specific retrievers & engines
+    fullwiki_retriever = GlobalRetriever.get_instance(corpus_type="fullwiki", index_type="hnsw")
+    fullwiki_engine = GreenEngine(retriever=fullwiki_retriever)
+
+    dpr_engine = None
+    if any(d in ("nq", "squad") for d in dataset_list):
+        dpr_retriever = GlobalRetriever.get_instance(corpus_type="dpr_wiki", index_type="hnsw")
+        dpr_engine = GreenEngine(retriever=dpr_retriever)
 
     streamer = MixedStreamer(
         dataset_names=dataset_list,
@@ -634,11 +672,10 @@ def main():
     
     for step in range(args.start_step, args.total_steps):
         batch_samples = [next(data_iter) for _ in range(BATCH_SIZE)]
-        
+
         batch_rewards = []
         batch_scaled_loss = 0.0
         batch_mean_kl = 0.0
-
         batch_correct = []
         batch_joules = []
         action_counts = {
@@ -647,16 +684,23 @@ def main():
         total_actions = 0
 
         lockstep_states = []
+        lockstep_engines = []
         forced_actions = []
         lockstep_samples = []
         for sample in batch_samples:
             question = sample["question"]
             ground_truth = sample["answer"]
-            dataset = sample.get("dataset", "hotpot")
-            logger.info(f"\n--- Processing Q: {question[:80]}... ---")
-            lockstep_samples.append((question, ground_truth, dataset))
+            dataset_name = sample.get("dataset", "hotpot")
+            q_engine = (
+                dpr_engine
+                if (dataset_name in ("nq", "squad") and dpr_engine is not None)
+                else fullwiki_engine
+            )
+            logger.info(f"\n--- Processing [{dataset_name}] Q: {question[:80]}... ---")
+            lockstep_samples.append((question, ground_truth, dataset_name))
             for g in range(NUM_GENERATIONS):
-                lockstep_states.append(create_initial_state(question, ground_truth, dataset=dataset))
+                lockstep_states.append(create_initial_state(question, ground_truth))
+                lockstep_engines.append(q_engine)
                 forced_actions.append(
                     actions.ACTION_DEC_LLM
                     if g == 0 and not args.no_force_trajectory
@@ -666,7 +710,7 @@ def main():
         lockstep_trajs, lockstep_final_states, lockstep_format_valid = rollout_batch_parallel(
             model,
             tokenizer,
-            engine,
+            lockstep_engines,
             lockstep_states,
             forced_actions,
             device,
@@ -726,7 +770,7 @@ def main():
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
             optimizer.step()
             optimizer.zero_grad()
-            warmup_scheduler.step()
+            scheduler.step()
             torch.cuda.empty_cache()
 
         avg_loss = batch_scaled_loss / BATCH_SIZE
@@ -750,6 +794,7 @@ def main():
                 "tools/dense_pct": action_counts["dense"] / safe_total_actions,
                 "tools/decompose_pct": action_counts["decompose"] / safe_total_actions,
                 "tools/reason_pct": action_counts["reason"] / safe_total_actions,
+                "train/lr": optimizer.param_groups[0]["lr"],
                 "step": step + 1,
             })
 
@@ -764,15 +809,20 @@ def main():
             eval_accuracy = 0.0
 
             for eval_sample in fixed_eval_samples:
+                eval_ds = eval_sample.get("dataset", "hotpot")
+                eval_engine = (
+                    dpr_engine
+                    if (eval_ds in ("nq", "squad") and dpr_engine is not None)
+                    else fullwiki_engine
+                )
                 logger.info(f"  [Eval] Q: {eval_sample['question'][:80]}")
                 init_state = create_initial_state(
                     eval_sample["question"],
                     eval_sample.get("answer", ""),
-                    dataset=eval_sample.get("dataset", "hotpot"),
                 )
-                
+
                 traj, final_state, format_valid = rollout_one_trajectory(
-                    model, tokenizer, engine, init_state, device, temperature=0.0
+                    model, tokenizer, eval_engine, init_state, device, temperature=0.0
                 )
                 
                 _, is_correct = compute_reward(
