@@ -548,6 +548,8 @@ def main():
         help="Override retrieval corpus (defaults to squad_wiki for squad/nq-only runs, fullwiki otherwise)",
     )
     parser.add_argument("--total_steps", type=int, default=2000, help="Total training steps")
+    parser.add_argument("--save_every", type=int, default=SAVE_EVERY, help="Save checkpoint every N steps")
+    parser.add_argument("--eval_every", type=int, default=EVAL_EVERY, help="Run validation eval every N steps")
     parser.add_argument("--no_wandb", "--no-wandb", dest="no_wandb", action="store_true", help="Disable Weights & Biases logging")
     parser.add_argument(
         "--no-force-trajectory",
@@ -787,12 +789,12 @@ def main():
                     "step": step + 1,
                 })
 
-            if (step + 1) % SAVE_EVERY == 0:
+            if (step + 1) % args.save_every == 0:
                 ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
                 model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
                 logger.info("Saved checkpoint to %s", ckpt_path)
 
-            if (step + 1) % EVAL_EVERY == 0:
+            if (step + 1) % args.eval_every == 0:
                 logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
                 model.eval()
                 eval_accuracy = 0.0
