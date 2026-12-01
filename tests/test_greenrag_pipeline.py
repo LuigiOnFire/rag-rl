@@ -9,7 +9,9 @@ import ast
 import gzip
 import importlib
 import importlib.util
+import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -17,7 +19,29 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    def _fallback_parse_yaml_params(stream):
+        text = stream.read() if hasattr(stream, "read") else str(stream)
+        params = {}
+        in_params = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if line.startswith("parameters:"):
+                in_params = True
+                continue
+            if in_params:
+                if not line.startswith(" "):
+                    break
+                m = re.match(r"^  ([A-Za-z0-9_]+):\s*$", line)
+                if m:
+                    params[m.group(1)] = {}
+        return {"parameters": params}
+
+    yaml = types.SimpleNamespace(safe_load=_fallback_parse_yaml_params)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -131,25 +155,32 @@ def _ensure_stub_modules():
             s = sum(exps)
             return _FakeTensor([e / s for e in exps], float, t.device)
 
+        class _DummyLambdaLR:
+            def __init__(self, optimizer, lr_lambda):
+                self.optimizer = optimizer
+                self.lr_lambda = lr_lambda
+
         torch_nn = _stub_module("torch.nn", {"Dropout": type("Dropout", (), {})})
         torch_nn_f = _stub_module("torch.nn.functional", {"log_softmax": _log_softmax, "softmax": _softmax})
         torch_optim = _stub_module("torch.optim", {"AdamW": object})
-        torch_sched = _stub_module("torch.optim.lr_scheduler", {"LambdaLR": object})
+        torch_sched = _stub_module("torch.optim.lr_scheduler", {"LambdaLR": _DummyLambdaLR})
         torch_mod = _stub_module("torch", {
             "Tensor": _FakeTensor,
             "tensor": lambda data, dtype=None, device="cpu": _FakeTensor(data, dtype=dtype, device=device),
             "zeros": lambda n, dtype=None, device="cpu": _FakeTensor([False] * n if dtype is bool else [0.0] * n, dtype=dtype, device=device),
+            "ones": lambda n, dtype=None, device="cpu": _FakeTensor([True] * n if dtype is bool else [1.0] * n, dtype=dtype, device=device),
             "all": lambda t: all(t.data),
             "argmax": lambda t: _FakeTensor(max(range(len(t.data)), key=lambda i: t.data[i])),
             "softmax": _softmax,
             "multinomial": lambda probs, num_samples=1: (_ for _ in ()).throw(AssertionError("multinomial should not be called at temperature=0")),
             "no_grad": _NoGrad,
+            "manual_seed": lambda s: None,
             "bool": bool,
             "long": int,
             "float32": float,
             "bfloat16": float,
             "device": str,
-            "cuda": types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
+            "cuda": types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None, manual_seed_all=lambda s: None),
             "nn": torch_nn,
             "optim": torch_optim,
         })
@@ -463,6 +494,111 @@ class TestPipelineScripts(unittest.TestCase):
         masked_list = masked.tolist() if hasattr(masked, "tolist") else masked.data
         self.assertEqual(masked_list, [-100, -100, -100, -100, -100, 5, 6])
 
+        # Truncated sequence whose final "Action: <id>" was clipped off, leaving >4 prompt tokens after history's "Action:"
+        truncated_seq = [1, 2, 3, 4, 4, 4, 4, 4, 4]
+        out_trunc = collator.torch_call([{"input_ids": truncated_seq}])
+        masked_trunc = out_trunc["labels"][0]
+        masked_trunc_list = masked_trunc.tolist() if hasattr(masked_trunc, "tolist") else masked_trunc.data
+        self.assertEqual(masked_trunc_list, [-100] * len(truncated_seq))
+
+    def test_director_model_decoupled_from_ollama_slm_model(self):
+        ollama_gguf = "hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest"
+        with mock.patch.dict(os.environ, {"SLM_MODEL": ollama_gguf}, clear=False):
+            os.environ.pop("DIRECTOR_MODEL", None)
+            sft_mod = _load_script_module("scripts/03_train_sft.py", "sft_decouple_mod")
+            loop_mod = _load_script_module("scripts/04_test_loop.py", "loop_decouple_mod")
+            grpo_mod = _load_script_module("scripts/05_train_grpo.py", "grpo_decouple_mod")
+            zero_mod = _load_script_module("scripts/05b_train_grpo_zero.py", "zero_decouple_mod")
+            eval_mod = _load_script_module("scripts/06_eval_checkpoints.py", "eval_decouple_mod")
+
+            self.assertEqual(sft_mod.BASE_MODEL, "Qwen/Qwen2.5-3B-Instruct")
+            self.assertEqual(loop_mod.BASE_MODEL, "Qwen/Qwen2.5-3B-Instruct")
+            self.assertEqual(grpo_mod.BASE_MODEL_ID, "Qwen/Qwen2.5-3B-Instruct")
+            self.assertEqual(zero_mod.BASE_MODEL_ID, "Qwen/Qwen2.5-3B-Instruct")
+            self.assertEqual(eval_mod.BASE_MODEL_ID, "Qwen/Qwen2.5-3B-Instruct")
+
+    def test_cost_table_reads_calibrated_json_and_calibrator_saves_schema(self):
+        from src.agent import actions
+        from src.env import cost_table
+        from src.oracle.calibrator import EnergyCalibrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cal_path = os.path.join(tmp, "cost_table.json")
+            calibrator = EnergyCalibrator(
+                datasets=("hotpot", "squad"),
+                iterations=1,
+                warmup=0,
+                output_path=cal_path,
+                use_ephemeral=True,
+            )
+            payload = calibrator.run()
+            self.assertIn("datasets", payload)
+            self.assertIn("hotpot", payload["datasets"])
+            self.assertIn("squad", payload["datasets"])
+
+            # Write distinct per-dataset calibrated numbers and verify get_offline_step_joules reads them
+            custom = {
+                "datasets": {
+                    "hotpot": {"0": 12.5, "3": 88.0},
+                    "squad": {"0": 9.0, "3": 140.0},
+                },
+                "default": {"0": 10.75, "3": 114.0},
+            }
+            with open(cal_path, "w", encoding="utf-8") as f:
+                json.dump(custom, f)
+            cost_table.reload_cost_table(cal_path)
+
+            self.assertAlmostEqual(
+                cost_table.get_offline_step_joules("hotpot", actions.ACTION_RET_VEC, cost_table_path=cal_path),
+                88.0,
+            )
+            self.assertAlmostEqual(
+                cost_table.get_offline_step_joules("squad", actions.ACTION_RET_VEC, cost_table_path=cal_path),
+                140.0,
+            )
+            self.assertAlmostEqual(
+                cost_table.get_offline_step_joules("nq", actions.ACTION_RET_VEC, cost_table_path=cal_path),
+                114.0,
+            )
+
+    def test_multicorpus_engine_and_dec_rsn_strategy_persistence(self):
+        from src.agent import actions, workers
+        from src.env.engine import GreenEngine, MultiCorpusEngine
+        from src.env.retriever import EphemeralRetriever
+        from src.env.state import create_initial_state
+
+        ret_hotpot = EphemeralRetriever(["HotpotDoc: Fact A"])
+        ret_squad = EphemeralRetriever(["SquadDoc: Fact B"])
+        eng_hotpot = GreenEngine(retriever=ret_hotpot, offline_energy=True)
+        eng_squad = GreenEngine(retriever=ret_squad, offline_energy=True)
+        multi = MultiCorpusEngine({"fullwiki": eng_hotpot, "squad_wiki": eng_squad})
+
+        with mock.patch.object(workers, "generate_query_for_keyword_search", return_value=("fact", {"input_size": 3, "output_size": 1})):
+            st_hp = multi.step(create_initial_state("Q1", dataset="hotpot"), actions.ACTION_RET_KEY)
+            st_sq = multi.step(create_initial_state("Q2", dataset="squad"), actions.ACTION_RET_KEY)
+            st_nq = multi.step(create_initial_state("Q3", dataset="nq"), actions.ACTION_RET_KEY)
+
+        self.assertEqual(st_hp["documents"][0]["title"], "HotpotDoc")
+        self.assertEqual(st_sq["documents"][0]["title"], "SquadDoc")
+        self.assertEqual(st_nq["documents"][0]["title"], "SquadDoc")
+
+        # Verify DEC_RSN persists its reasoning trace into state['strategy']
+        dec_out = "First find X, then verify Y.\n---SUBQUERIES---\n1. What is X?\n2. What is Y?"
+        with mock.patch.object(workers, "generate_plan", return_value=(dec_out, {"input_size": 10, "output_size": 15})):
+            st_dec = eng_hotpot.step(create_initial_state("Complex Q", dataset="hotpot"), actions.ACTION_DEC_RSN)
+        self.assertEqual(st_dec["strategy"], "First find X, then verify Y.")
+        self.assertEqual(len(st_dec["subqueries"]), 2)
+
+    def test_multiref_judge_and_waterfall_has_2_1(self):
+        from src.agent import actions
+        from src.oracle.judge import SoftJudge
+        from src.oracle.search import WaterfallOracle
+
+        judge = SoftJudge()
+        ok, _ = judge.judge("NYC", ["New York City", "NYC"], "Where is Central Park?")
+        self.assertTrue(ok)
+        self.assertIn([actions.ACTION_RET_KEY, actions.ACTION_GEN_LLM], WaterfallOracle.STRATEGIES)
+
     def test_grpo_sweep_yaml_matches_cli_and_greedy_argmax(self):
         grpo_mod = _load_script_module("scripts/05_train_grpo.py", "train_grpo_mod")
 
@@ -479,21 +615,57 @@ class TestPipelineScripts(unittest.TestCase):
                         cli_flags.add(arg.value)
         for param in sweep_cfg["parameters"]:
             self.assertIn(f"--{param}", cli_flags, f"grpo_sweep.yaml param --{param} missing from 05_train_grpo.py")
-        for expected_flag in ("--tb_dir", "--no_tb", "--save_every", "--eval_every"):
+        for expected_flag in (
+            "--tb_dir", "--no_tb", "--save_every", "--save_steps", "--eval_every",
+            "--seed", "--lr_schedule", "--use-action-mask", "--force-trajectory",
+            "--uniform-returns", "--no-kl-decoupling",
+        ):
             self.assertIn(expected_flag, cli_flags, f"Expected CLI flag {expected_flag} missing from 05_train_grpo.py")
 
-        # Verify standalone GRPO-Zero script parses cleanly and has TensorBoard flags without SFT dependency
+        # Verify standalone GRPO-Zero script parses cleanly and has no SFT dependency
         zero_text = (REPO_ROOT / "scripts/05b_train_grpo_zero.py").read_text(encoding="utf-8")
         self.assertNotIn("SFT_MODEL_PATH", zero_text)
         ast.parse(zero_text)
 
-        # 2. Verify Bellman causal returns strip sunk energy
+        # 2. Verify Bellman causal returns strip sunk energy vs uniform-return ablation
         traj = [{"step_joules": 300.0}, {"step_joules": 500.0}]
         returns = grpo_mod.compute_causal_returns(traj, root_reward=0.92, is_correct=True, joule_lambda=1e-4)
         self.assertAlmostEqual(returns[0], 1.0 - 1e-4 * 800.0)
         self.assertAlmostEqual(returns[1], 1.0 - 1e-4 * 500.0)
 
-        # 3. Verify greedy sample_action at temperature=0.0 uses argmax (not multinomial)
+        adv_uniform, all_ok = grpo_mod.compute_step_advantages(
+            trajectories=[traj, [{"step_joules": 200.0}]],
+            rewards=[0.92, 0.98],
+            correct_flags=[True, True],
+            joule_lambda=1e-4,
+            no_force_trajectory=True,
+            uniform_returns=True,
+        )
+        self.assertTrue(all_ok)
+        self.assertAlmostEqual(adv_uniform[0][0], adv_uniform[0][1])
+
+        # 3. Verify unmasked default vs contingency action mask
+        from src.env.state import create_initial_state
+        st0 = create_initial_state("Test Q")
+        unmasked = grpo_mod.build_action_mask(st0, "cpu", use_action_mask=False)
+        masked = grpo_mod.build_action_mask(st0, "cpu", use_action_mask=True)
+        unmasked_list = unmasked.tolist() if hasattr(unmasked, "tolist") else unmasked.data
+        masked_list = masked.tolist() if hasattr(masked, "tolist") else masked.data
+        self.assertEqual(unmasked_list, [True] * 9)
+        self.assertFalse(masked_list[8])  # ACTION_FAIL masked at step 0 under contingency mask
+
+        # 4. Verify cosine LR scheduler and save_steps parser
+        self.assertEqual(grpo_mod.parse_save_steps("500, 750,1000"), {500, 750, 1000})
+        sched = grpo_mod.build_lr_scheduler(
+            optimizer=None, total_steps=800, gradient_accum=8, start_step=0,
+            lr_schedule="cosine", warmup_updates=10, min_lr_ratio=0.1,
+        )
+        fn = sched.lr_lambda if not isinstance(sched.lr_lambda, list) else sched.lr_lambda[0]
+        self.assertAlmostEqual(fn(0), 0.1)
+        self.assertAlmostEqual(fn(9), 1.0)
+        self.assertAlmostEqual(fn(100), 0.1)
+
+        # 5. Verify greedy sample_action at temperature=0.0 uses argmax (not multinomial)
         import torch
 
         class _ToyTokenizer:
@@ -519,12 +691,37 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertEqual(act_id, 3)
         self.assertEqual(tok_id, 3)
 
-    def test_eval_checkpoints_metrics_and_optional_checkpoints(self):
+    def test_eval_checkpoints_metrics_and_offline_oracle(self):
         eval_mod = _load_script_module("scripts/06_eval_checkpoints.py", "eval_ckpt_mod")
         self.assertEqual(eval_mod.compute_em("The Paris!", "paris"), 1.0)
+        self.assertEqual(eval_mod.compute_em("NYC", ["New York City", "NYC"]), 1.0)
         self.assertAlmostEqual(eval_mod.compute_f1("New York City", "New York"), 0.8)
+        self.assertAlmostEqual(eval_mod.compute_f1("NYC", ["New York", "NYC"]), 1.0)
         self.assertTrue(eval_mod.is_abstention("No relevant information found."))
         self.assertFalse(eval_mod.is_abstention("Paris"))
+
+        # Verify Offline Optimal (Waterfall Oracle) chooses cheapest correct route per query
+        route_cheap = [
+            {"q_idx": 0, "label": "Direct SLM", "action_ids": [0], "path_str": "0", "num_steps": 1,
+             "is_multi_hop": False, "has_decompose": False, "is_timeout": False,
+             "is_correct": True, "em": 1.0, "f1": 1.0, "joules": 50.0, "latency_sec": 0.5},
+            {"q_idx": 1, "label": "Direct SLM", "action_ids": [0], "path_str": "0", "num_steps": 1,
+             "is_multi_hop": False, "has_decompose": False, "is_timeout": False,
+             "is_correct": False, "em": 0.0, "f1": 0.0, "joules": 50.0, "latency_sec": 0.5},
+        ]
+        route_heavy = [
+            {"q_idx": 0, "label": "Fixed [3->1]", "action_ids": [3, 1], "path_str": "3 -> 1", "num_steps": 2,
+             "is_multi_hop": False, "has_decompose": False, "is_timeout": False,
+             "is_correct": True, "em": 1.0, "f1": 1.0, "joules": 300.0, "latency_sec": 2.0},
+            {"q_idx": 1, "label": "Fixed [3->1]", "action_ids": [3, 1], "path_str": "3 -> 1", "num_steps": 2,
+             "is_multi_hop": False, "has_decompose": False, "is_timeout": False,
+             "is_correct": True, "em": 1.0, "f1": 1.0, "joules": 300.0, "latency_sec": 2.0},
+        ]
+        summary, recs = eval_mod.build_offline_oracle_baseline("hotpot", [route_cheap, route_heavy])
+        self.assertAlmostEqual(summary["accuracy"], 1.0)
+        self.assertAlmostEqual(summary["mean_joules"], 175.0)
+        self.assertEqual(recs[0]["oracle_selected_policy"], "Direct SLM")
+        self.assertEqual(recs[1]["oracle_selected_policy"], "Fixed [3->1]")
 
 
 if __name__ == "__main__":

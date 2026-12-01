@@ -5,6 +5,7 @@
 import os
 import sys
 import json
+import math
 import time
 import copy
 import shutil
@@ -13,7 +14,7 @@ import logging
 import random
 import argparse
 import numpy as np
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Set
 
 import torch
 import torch.nn.functional as F
@@ -35,7 +36,7 @@ from src.data.loader import MixedStreamer
 from src.env.state import GreenState, create_initial_state, get_active_subquery
 
 from src.env.retriever import GlobalRetriever
-from src.env.engine import GreenEngine
+from src.env.engine import GreenEngine, MultiCorpusEngine, corpus_type_for_dataset
 from src.agent import actions
 from src.agent.prompts import format_state_for_prompt
 from src.oracle.judge import SoftJudge
@@ -47,9 +48,8 @@ from concurrent.futures import ThreadPoolExecutor
 # ──────────────────────────────────────────────────────────────────────────────
 
 SFT_MODEL_PATH       = "models/green-rag-sft-v1"
-BASE_MODEL_ID        = os.getenv("SLM_MODEL", "Qwen/Qwen2.5-3B-Instruct")
-if BASE_MODEL_ID in ("qwen2.5:3b", "qwen2.5"):
-    BASE_MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
+# Director backbone is explicitly decoupled from Ollama's SLM_MODEL worker env var.
+BASE_MODEL_ID        = os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct")
 
 NUM_GENERATIONS      = 4       # Rollouts per prompt (G)
 BATCH_SIZE           = 2       # Questions per gradient step
@@ -60,7 +60,7 @@ SAVE_EVERY           = 50
 EVAL_EVERY           = 50
 EVAL_SAMPLES         = 20
 USE_WANDB            = True
-WANDB_PROJECT        = "greenrag-grpo"
+WANDB_PROJECT        = os.getenv("WANDB_PROJECT", "thrifty-rag-grpo")
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -145,16 +145,21 @@ def compute_step_advantages(
     correct_flags: List[bool],
     joule_lambda: float,
     no_force_trajectory: bool,
+    uniform_returns: bool = False,
 ) -> Tuple[Optional[List[List[float]]], bool]:
     """
     Computes depth-aligned Dr. GRPO advantages A_{i,t} = G_{i,t} - mean(G_{.,t}).
     At depth t, the comparison cohort includes rollouts still active at step t
     plus rollouts already absorbed into a successful terminal state (G^abs = 1.0).
+    When `uniform_returns=True`, broadcasts full-trajectory return G_{i,0} to all steps (ablation).
     """
-    step_returns = [
-        compute_causal_returns(traj, r, corr, joule_lambda)
-        for traj, r, corr in zip(trajectories, rewards, correct_flags)
-    ]
+    if uniform_returns:
+        step_returns = [[r] * len(traj) for traj, r in zip(trajectories, rewards)]
+    else:
+        step_returns = [
+            compute_causal_returns(traj, r, corr, joule_lambda)
+            for traj, r, corr in zip(trajectories, rewards, correct_flags)
+        ]
 
     if no_force_trajectory:
         active_indices = [i for i, traj in enumerate(trajectories) if len(traj) > 0]
@@ -178,36 +183,60 @@ def compute_step_advantages(
     step_advantages = [[0.0] * len(traj) for traj in trajectories]
     any_nonzero = False
 
-    for t in range(max_len):
-        cohort_vals = []
+    if uniform_returns:
+        all_failed_root = max(root_vals) <= 0.0
         for i in active_indices:
-            if t < len(trajectories[i]):
-                cohort_vals.append(step_returns[i][t])
-            elif correct_flags[i]:
-                # Absorbed into a solved terminal state prior to step t (0 future Joules)
-                cohort_vals.append(1.0)
+            adv = step_returns[i][0] - root_mean
+            if all_failed_root:
+                adv = min(0.0, adv)
+            step_advantages[i] = [adv] * len(trajectories[i])
+            if abs(adv) >= 1e-8:
+                any_nonzero = True
+    else:
+        for t in range(max_len):
+            cohort_vals = []
+            for i in active_indices:
+                if t < len(trajectories[i]):
+                    cohort_vals.append(step_returns[i][t])
+                elif correct_flags[i]:
+                    # Absorbed into a solved terminal state prior to step t (0 future Joules)
+                    cohort_vals.append(1.0)
 
-        if len(cohort_vals) >= 2:
-            baseline_t = sum(cohort_vals) / len(cohort_vals)
-            all_failed_t = max(cohort_vals) <= 0.0
-        else:
-            baseline_t = root_mean
-            all_failed_t = max(root_vals) <= 0.0
+            if len(cohort_vals) >= 2:
+                baseline_t = sum(cohort_vals) / len(cohort_vals)
+                all_failed_t = max(cohort_vals) <= 0.0
+            else:
+                baseline_t = root_mean
+                all_failed_t = max(root_vals) <= 0.0
 
-        for i in active_indices:
-            if t < len(trajectories[i]):
-                adv = step_returns[i][t] - baseline_t
-                if all_failed_t:
-                    adv = min(0.0, adv)
-                step_advantages[i][t] = adv
-                if abs(adv) >= 1e-8:
-                    any_nonzero = True
+            for i in active_indices:
+                if t < len(trajectories[i]):
+                    adv = step_returns[i][t] - baseline_t
+                    if all_failed_t:
+                        adv = min(0.0, adv)
+                    step_advantages[i][t] = adv
+                    if abs(adv) >= 1e-8:
+                        any_nonzero = True
 
     if not any_nonzero:
         return None, False
 
     all_passed = all(correct_flags[i] for i in active_indices)
     return step_advantages, all_passed
+
+
+def build_action_mask(
+    state: GreenState,
+    device: torch.device,
+    use_action_mask: bool = False,
+) -> torch.Tensor:
+    """
+    Returns either the state-machine contingency mask (when `use_action_mask=True`)
+    or an unmasked all-True boolean tensor over all 9 actions (clean baseline default).
+    """
+    if use_action_mask:
+        return get_valid_action_mask(state, device)
+    return torch.ones(9, dtype=torch.bool, device=device)
 
 
 def get_valid_action_mask(state: GreenState, device: torch.device) -> torch.Tensor:
@@ -298,11 +327,12 @@ def sample_action(
 def rollout_one_trajectory(
     model,
     tokenizer,
-    engine: GreenEngine,
+    engine,
     initial_state: GreenState,
     device: torch.device,
     temperature: float = 0.8,
-    forced_root_action: Optional[int] = None
+    forced_root_action: Optional[int] = None,
+    use_action_mask: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Optional[GreenState], bool]:
     model.set_adapter("active_rl")
     model.eval()
@@ -312,8 +342,8 @@ def rollout_one_trajectory(
     format_valid = False
 
     for step_i in range(MAX_STEPS_PER_TRAJ):
-        prompt = format_state_for_prompt(state) + " Action: "
-        valid_mask = get_valid_action_mask(state, device)
+        prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
+        valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
         
         # Apply forced action override only at the root decision (Step 0)
         current_force = forced_root_action if step_i == 0 else None
@@ -352,12 +382,13 @@ def rollout_one_trajectory(
 def rollout_batch_parallel(
     model,
     tokenizer,
-    engine: GreenEngine,
+    engine,
     initial_states: List[GreenState],
     forced_root_actions: List[Optional[int]],
     device: torch.device,
     temperature: float = 0.8,
     max_workers: int = 8,
+    use_action_mask: bool = False,
 ):
     model.set_adapter("active_rl")
     model.eval()
@@ -375,8 +406,8 @@ def rollout_batch_parallel(
             if not active_idxs:
                 break
 
-            prompts = [format_state_for_prompt(states[i]) + " Action: " for i in active_idxs]
-            masks = torch.stack([get_valid_action_mask(states[i], device) for i in active_idxs])
+            prompts = [format_state_for_prompt(states[i], max_steps=MAX_STEPS_PER_TRAJ) + " Action: " for i in active_idxs]
+            masks = torch.stack([build_action_mask(states[i], device, use_action_mask=use_action_mask) for i in active_idxs])
             inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
 
             # 1. Single batched forward pass on L40S for all active rollouts
@@ -440,7 +471,9 @@ def grpo_loss(
     batch_scale: float = 1.0,
     kl_coef: float = 0.04,
     clip_eps: float = CLIP_EPS,
-    no_force_trajectory: bool = False,
+    no_force_trajectory: bool = True,
+    uniform_returns: bool = False,
+    no_kl_decoupling: bool = False,
 ) -> Tuple[float, float]:
     step_advantages, all_passed = compute_step_advantages(
         trajectories=trajectories,
@@ -448,12 +481,13 @@ def grpo_loss(
         correct_flags=correct_flags,
         joule_lambda=joule_lambda,
         no_force_trajectory=no_force_trajectory,
+        uniform_returns=uniform_returns,
     )
     if step_advantages is None:
         return 0.0, 0.0
 
-    # Conditionally decouple SFT KL tether on all-pass batches
-    effective_kl_coef = 0.0 if all_passed else kl_coef
+    # Conditionally decouple SFT KL tether on all-pass batches (unless ablated via --no-kl-decoupling)
+    effective_kl_coef = 0.0 if (all_passed and not no_kl_decoupling) else kl_coef
 
     num_valid = sum(1 for t in trajectories if len(t) > 0)
     if num_valid == 0:
@@ -481,8 +515,9 @@ def grpo_loss(
                     in_subquery_loop = True
                 continue
 
-            # 1. If trajectory timed out, punish downstream loop steps (step_i > 0), not root
-            if is_timeout and step_i == 0:
+            # 1. If a multi-step trajectory timed out, punish downstream loop steps (step_i > 0), not root.
+            # Keep step_i == 0 active for 1-step aborts (e.g. ACTION_FAIL at step 0) so the policy unlearns them.
+            if is_timeout and step_i == 0 and len(traj) > 1:
                 continue
 
             # 2. If trajectory PASSED but got negative step advantage due to energy cost,
@@ -566,49 +601,178 @@ def save_adapter_checkpoint(
         shutil.rmtree(backup_dir)
 
 
+def parse_save_steps(raw: str) -> Set[int]:
+    """Parse a comma-separated step list (e.g. '500,750,1000') into a set of positive ints."""
+    steps: Set[int] = set()
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        val = int(part)
+        if val > 0:
+            steps.add(val)
+    return steps
+
+
+def build_lr_scheduler(
+    optimizer,
+    total_steps: int,
+    gradient_accum: int,
+    start_step: int = 0,
+    lr_schedule: str = "cosine",
+    warmup_updates: Optional[int] = None,
+    min_lr_ratio: float = 0.1,
+) -> LambdaLR:
+    """Linear warmup followed by cosine decay (or constant LR) indexed by optimizer updates."""
+    total_updates = max(1, total_steps // max(1, gradient_accum))
+    start_update = max(0, start_step // max(1, gradient_accum))
+    warm = (
+        max(0, int(warmup_updates))
+        if warmup_updates is not None
+        else min(40, max(1, int(0.05 * total_updates)))
+    )
+
+    def lr_lambda(update_idx: int) -> float:
+        cur = start_update + update_idx
+        if warm > 0 and cur < warm:
+            return float(cur + 1) / float(warm)
+        if lr_schedule == "constant" or total_updates <= warm:
+            return 1.0
+        progress = min(1.0, max(0.0, float(cur - warm) / float(max(1, total_updates - warm))))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return float(min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+    return LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def build_training_engine(
+    dataset_list: List[str],
+    corpus_override: Optional[str] = None,
+    index_type: str = "hnsw",
+) -> MultiCorpusEngine:
+    """
+    Initialize retrieval engine(s) so each dataset queries its matched corpus:
+      hotpot -> fullwiki, squad/nq -> squad_wiki
+    unless --corpus_type explicitly overrides all datasets.
+    """
+    if corpus_override:
+        retriever = GlobalRetriever.get_instance(corpus_type=corpus_override, index_type=index_type)
+        eng = GreenEngine(retriever=retriever, offline_energy=True)
+        return MultiCorpusEngine(
+            {corpus_override: eng},
+            default_corpus=corpus_override,
+            override_corpus=corpus_override,
+        )
+
+    needed_corpora = sorted({corpus_type_for_dataset(d) for d in dataset_list})
+    engines_by_corpus: Dict[str, GreenEngine] = {}
+    for ctype in needed_corpora:
+        retriever = GlobalRetriever.get_instance(corpus_type=ctype, index_type=index_type)
+        engines_by_corpus[ctype] = GreenEngine(retriever=retriever, offline_energy=True)
+    logger.info("Initialized MultiCorpusEngine for corpora: %s", needed_corpora)
+    return MultiCorpusEngine(engines_by_corpus, default_corpus=needed_corpora[0])
+
+
 def main():
-    parser = argparse.ArgumentParser(description="GRPO Training for GreenRAG")
+    parser = argparse.ArgumentParser(description="GRPO Training for Thrifty RAG (GreenRAG)")
     parser.add_argument("--learning_rate", type=float, default=1.0e-6)
+    parser.add_argument("--lr_schedule", choices=["cosine", "constant"], default="cosine", help="LR decay schedule after warmup (default: cosine)")
+    parser.add_argument("--warmup_updates", type=int, default=None, help="Linear warmup optimizer updates (default: auto 5%% capped at 40)")
+    parser.add_argument("--min_lr_ratio", type=float, default=0.1, help="Cosine decay floor fraction of peak LR (default: 0.1)")
     parser.add_argument("--kl_coef", type=float, default=0.0015)
     parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="PPO clipping epsilon")
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
     parser.add_argument("--danger_pay_base", type=float, default=0.10, help="Deprecated (retained for CLI compatibility)")
-    parser.add_argument("--run_name", type=str, default="greenrag-grpo-baseline")
-    parser.add_argument("--output_dir", type=str, default="models/green-rag-grpo-baseline")
+    parser.add_argument("--run_name", type=str, default="thrifty-rag-grpo-baseline")
+    parser.add_argument("--output_dir", type=str, default="models/thrifty-rag-grpo-baseline")
     parser.add_argument("--gradient_accum", type=int, default=8)
     parser.add_argument("--joule_lambda", type=float, default=1.0e-5, help="Energy penalty coefficient")
+    parser.add_argument("--seed", type=int, default=42, help="Global random seed for dataset order and sampling")
     parser.add_argument("--resume_from", type=str, default=None, help="Path to checkpoint directory to resume from")
     parser.add_argument("--start_step", type=int, default=0, help="Step number to resume training from")
-    parser.add_argument("--datasets", type=str, default="hotpot", help="Comma-separated dataset names, e.g., 'hotpot' or 'hotpot,squad'")
+    parser.add_argument("--datasets", type=str, default="hotpot", help="Comma-separated dataset names, e.g., 'hotpot' or 'hotpot,squad,nq'")
     parser.add_argument(
         "--corpus_type",
         type=str,
         default=None,
         choices=["fullwiki", "squad_wiki", "dpr_wiki"],
-        help="Override retrieval corpus (defaults to squad_wiki for squad/nq-only runs, fullwiki otherwise)",
+        help="Optional single-corpus override (by default each dataset uses its matched corpus)",
     )
     parser.add_argument("--total_steps", type=int, default=2000, help="Total training steps")
     parser.add_argument("--save_every", type=int, default=SAVE_EVERY, help="Save latest checkpoint every N steps")
+    parser.add_argument(
+        "--save_steps",
+        type=str,
+        default="",
+        help="Optional comma-separated step numbers to snapshot as step_<N> (e.g. '500,750,1000')",
+    )
     parser.add_argument("--eval_every", type=int, default=EVAL_EVERY, help="Run validation eval every N steps")
     parser.add_argument("--eval_samples", type=int, default=EVAL_SAMPLES, help="Number of validation samples per eval")
     parser.add_argument(
         "--keep_all_checkpoints",
         action="store_true",
-        help="Also retain every step_<N> checkpoint in addition to latest/ and best/",
+        help="Also retain every step_<N> checkpoint at --save_every in addition to latest/ and best/",
     )
     parser.add_argument("--tb_dir", "--tb-dir", dest="tb_dir", type=str, default=None, help="TensorBoard log directory (default: runs/<run_name>)")
     parser.add_argument("--no_tb", "--no-tb", dest="no_tb", action="store_true", help="Disable TensorBoard logging")
     parser.add_argument("--no_wandb", "--no-wandb", dest="no_wandb", action="store_true", help="Disable Weights & Biases logging")
+    # Contingency mechanisms (disabled by default per RESEARCH_PLAN.md Section 3)
+    parser.add_argument(
+        "--use-action-mask",
+        "--use_action_mask",
+        dest="use_action_mask",
+        action="store_true",
+        default=False,
+        help="Contingency #1: enable subquery state-machine action masking (default: disabled)",
+    )
+    parser.add_argument(
+        "--no-action-mask",
+        "--no_action_mask",
+        dest="use_action_mask",
+        action="store_false",
+        help="Disable subquery state-machine action masking (default)",
+    )
+    parser.add_argument(
+        "--force-trajectory",
+        "--force_trajectory",
+        dest="no_force_trajectory",
+        action="store_false",
+        default=True,
+        help="Contingency #2: force g=0 root decomposition exploration (default: organic 4-rollout)",
+    )
     parser.add_argument(
         "--no-force-trajectory",
         "--no_force_trajectory",
         dest="no_force_trajectory",
         action="store_true",
-        help="Disable the forced decomposition rollout used for structural exploration",
+        help="Organic 4-rollout sampling without forced decomposition (default)",
+    )
+    # Internal ablations (RESEARCH_PLAN.md Section 2)
+    parser.add_argument(
+        "--uniform-returns",
+        "--uniform_returns",
+        dest="uniform_returns",
+        action="store_true",
+        help="Ablation: broadcast trajectory return G_{i,0} to all steps instead of Bellman causal G_{i,t}",
+    )
+    parser.add_argument(
+        "--no-kl-decoupling",
+        "--no_kl_decoupling",
+        dest="no_kl_decoupling",
+        action="store_true",
+        help="Ablation: keep kl_coef active even on all-pass rollout groups",
     )
 
     args = parser.parse_args()
     use_wandb = USE_WANDB and not args.no_wandb
+    snapshot_steps = parse_save_steps(args.save_steps)
+
+    # Global deterministic seeding across runs in a sweep
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     os.makedirs(args.output_dir, exist_ok=True)
@@ -664,32 +828,34 @@ def main():
         lr=args.learning_rate,
         betas=(args.adam_beta1, 0.999),
     )
-    if args.start_step > 0:
-        warmup_scheduler = LambdaLR(optimizer, lr_lambda=lambda _: 1.0)
-    else:
-        warmup_scheduler = LambdaLR(
-            optimizer,
-            lr_lambda=lambda update: min(1.0, (update + 1) / 40.0),
-        )
+    warmup_scheduler = build_lr_scheduler(
+        optimizer=optimizer,
+        total_steps=args.total_steps,
+        gradient_accum=args.gradient_accum,
+        start_step=args.start_step,
+        lr_schedule=args.lr_schedule,
+        warmup_updates=args.warmup_updates,
+        min_lr_ratio=args.min_lr_ratio,
+    )
 
-    # 1. Initialize training data stream
+    # 1. Initialize training data stream & per-dataset retrieval engines
     dataset_list = [d.strip() for d in args.datasets.split(",") if d.strip()]
     if not dataset_list:
         raise ValueError("--datasets must specify at least one dataset name.")
-    corpus_type = args.corpus_type or (
-        "squad_wiki" if set(dataset_list).issubset({"squad", "nq"}) else "fullwiki"
-    )
-    retriever = GlobalRetriever.get_instance(corpus_type=corpus_type, index_type="hnsw")
-    engine = GreenEngine(retriever=retriever, offline_energy=True)
+    engine = build_training_engine(dataset_list, corpus_override=args.corpus_type, index_type="hnsw")
 
     configs = {}
+    eval_configs = {}
     for d in dataset_list:
         configs[d] = {"setting": "fullwiki", "split": "train"} if d == "hotpot" else {"split": "train"}
+        eval_configs[d] = {"setting": "fullwiki", "split": "validation"} if d == "hotpot" else {"split": "validation"}
 
     streamer = MixedStreamer(
         dataset_names=dataset_list,
         weights=[1.0 / len(dataset_list)] * len(dataset_list),
-        configs=configs
+        shuffle=True,
+        seed=args.seed,
+        configs=configs,
     )
     data_iter = streamer.stream()
 
@@ -702,14 +868,14 @@ def main():
             data_iter = streamer.stream()
             return next(data_iter)
 
-    # Pre-load deterministic evaluation samples ONCE
-    logger.info("Pre-loading %d deterministic evaluation samples...", args.eval_samples)
+    # Pre-load deterministic evaluation samples across active training datasets
+    logger.info("Pre-loading %d deterministic evaluation samples across %s...", args.eval_samples, dataset_list)
     eval_streamer = MixedStreamer(
-        dataset_names=["hotpot"],
-        weights=[1.0],
+        dataset_names=dataset_list,
+        weights=[1.0 / len(dataset_list)] * len(dataset_list),
         shuffle=True,
         seed=42,  # Fully deterministic across all runs, seeds, and machines
-        configs={"hotpot": {"setting": "fullwiki", "split": "validation"}}
+        configs=eval_configs,
     )
     eval_iter = eval_streamer.stream()
     fixed_eval_samples = []
@@ -764,12 +930,12 @@ def main():
             lockstep_samples = []
             for sample in batch_samples:
                 question = sample["question"]
-                ground_truth = sample["answer"]
+                ground_truth = sample.get("answers") or sample["answer"]
                 dataset = sample.get("dataset", "hotpot")
-                logger.info(f"\n--- Processing Q: {question[:80]}... ---")
+                logger.info(f"\n--- Processing Q [{dataset}]: {question[:80]}... ---")
                 lockstep_samples.append((question, ground_truth, dataset))
                 for g in range(NUM_GENERATIONS):
-                    lockstep_states.append(create_initial_state(question, ground_truth, dataset=dataset))
+                    lockstep_states.append(create_initial_state(question, sample["answer"], dataset=dataset))
                     forced_actions.append(
                         actions.ACTION_DEC_LLM
                         if g == 0 and not args.no_force_trajectory
@@ -785,6 +951,7 @@ def main():
                 device,
                 temperature=0.8,
                 max_workers=8,
+                use_action_mask=args.use_action_mask,
             )
 
             for sample_idx, (question, ground_truth, dataset) in enumerate(lockstep_samples):
@@ -830,6 +997,8 @@ def main():
                     kl_coef=args.kl_coef,
                     clip_eps=args.clip_eps,
                     no_force_trajectory=args.no_force_trajectory,
+                    uniform_returns=args.uniform_returns,
+                    no_kl_decoupling=args.no_kl_decoupling,
                 )
                 batch_scaled_loss += sample_scaled_loss
                 batch_mean_kl += sample_mean_kl
@@ -901,6 +1070,13 @@ def main():
                     model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
                     logger.info("Saved step checkpoint to %s", ckpt_path)
 
+            if (step + 1) in snapshot_steps and not (
+                args.keep_all_checkpoints and (step + 1) % args.save_every == 0
+            ):
+                ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
+                model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
+                logger.info("Saved scheduled grid checkpoint to %s", ckpt_path)
+
             if (step + 1) % args.eval_every == 0:
                 logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
                 model.eval()
@@ -929,13 +1105,15 @@ def main():
                         device,
                         temperature=0.0,
                         max_workers=len(chunk_states),
+                        use_action_mask=args.use_action_mask,
                     )
                     for eval_sample, traj, final_state, format_valid in zip(
                         chunk, chunk_trajs, chunk_final_states, chunk_format_valids
                     ):
+                        eval_gt = eval_sample.get("answers") or eval_sample["answer"]
                         eval_r, is_correct = compute_reward(
                             final_state,
-                            eval_sample["answer"],
+                            eval_gt,
                             eval_sample["question"],
                             format_valid,
                             joule_lambda=args.joule_lambda,

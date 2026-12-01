@@ -15,16 +15,8 @@ import hashlib
 from src.env.state import GreenState, GreenHistoryItem, get_active_subquery
 from src.agent import actions, workers
 from src.env.retriever import EphemeralRetriever, GlobalRetriever
-from typing import Union  # <--- Add this line!
+from typing import Union
 from src.env.cost_table import get_offline_step_joules
-
-# Get the cost table
-try:
-    with open("data/meta/cost_table.json", "r") as f:
-        COST_TABLE = json.load(f)
-except FileNotFoundError:
-    print("Warning: cost_table.json not found. Using default costs (1.0).")
-    COST_TABLE = {}
 
 trace_logger = logging.getLogger("LLM_TRACE")
 trace_logger.addHandler(logging.NullHandler())
@@ -61,8 +53,8 @@ class GreenEngine:
             finally:
                 os.environ.update(hidden_slurm_vars)
     
-    def get_cost(self, action_id: int) -> float:
-        return COST_TABLE.get(str(action_id), 1.0)
+    def get_cost(self, action_id: int, dataset: str = "hotpot") -> float:
+        return get_offline_step_joules(dataset, action_id)
 
     def stop(self) -> None:
         """Stop live hardware tracking if it was initialized."""
@@ -255,8 +247,12 @@ class GreenEngine:
                 # Previously this would recursively decompose the active subquery
                 # I'm going to change the logic here
                 # Now we always decompose the MAIN query, overwriting any existing subqueries
+                reasoning_text = ""
                 if "---SUBQUERIES---" in plan_text:
                     reasoning_text, subquery_text = plan_text.split("---SUBQUERIES---", 1)
+                    reasoning_text = reasoning_text.strip()
+                    if reasoning_text:
+                        new_state['strategy'] = reasoning_text
                 else:
                     subquery_text = plan_text
 
@@ -275,7 +271,10 @@ class GreenEngine:
 
                 new_state['subqueries'] = new_subs
                 task_preview = "\n".join([f"{i}. {sub['question']}" for i, sub in enumerate(new_subs)])
-                obs = f"Decomposed into {len(new_subs)} sub-tasks:\n{task_preview}"
+                if reasoning_text:
+                    obs = f"Reasoning: {reasoning_text}\nDecomposed into {len(new_subs)} sub-tasks:\n{task_preview}"
+                else:
+                    obs = f"Decomposed into {len(new_subs)} sub-tasks:\n{task_preview}"
                     
             # [8]: FAILURE
             elif action_id == actions.ACTION_FAIL:
@@ -378,4 +377,47 @@ class GreenEngine:
             formatted_docs.append({"title": title, "content": content, "relevance": "UNKNOWN"})
 
         return formatted_docs
+
+
+def corpus_type_for_dataset(dataset: Optional[str]) -> str:
+    """Canonical retrieval corpus mapping: HotpotQA -> fullwiki, SQuAD/NQ -> squad_wiki (DPR)."""
+    ds_key = (dataset or "hotpot").lower().strip().replace("-", "_").replace(" ", "_")
+    if ds_key in ("squad", "squad_v1", "squad_v2", "nq", "nq_open", "natural_questions"):
+        return "squad_wiki"
+    return "fullwiki"
+
+
+class MultiCorpusEngine:
+    """
+    Routes GreenEngine.step() calls to the retrieval corpus matching each state's `dataset`.
+    Prevents mixed-dataset training (e.g. hotpot,squad,nq) from querying HotpotQA's fullwiki
+    corpus for SQuAD/NQ examples.
+    """
+    def __init__(
+        self,
+        engines_by_corpus: Dict[str, GreenEngine],
+        default_corpus: str = "fullwiki",
+        override_corpus: Optional[str] = None,
+    ):
+        self.engines_by_corpus = engines_by_corpus
+        self.default_corpus = default_corpus
+        self.override_corpus = override_corpus
+
+    def _select_engine(self, dataset: Optional[str]) -> GreenEngine:
+        corpus = self.override_corpus or corpus_type_for_dataset(dataset)
+        if corpus in self.engines_by_corpus:
+            return self.engines_by_corpus[corpus]
+        return self.engines_by_corpus[self.default_corpus]
+
+    def step(self, state: GreenState, action_id: int, argument: Optional[str] = None) -> GreenState:
+        engine = self._select_engine(state.get("dataset"))
+        return engine.step(state, action_id, argument=argument)
+
+    def stop(self) -> None:
+        seen = set()
+        for eng in self.engines_by_corpus.values():
+            if id(eng) not in seen:
+                seen.add(id(eng))
+                eng.stop()
+
        

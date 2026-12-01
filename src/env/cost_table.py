@@ -1,14 +1,24 @@
+import json
+import logging
+import os
+from typing import Dict, Optional, Tuple
+
 from src.agent import actions
 
-# Mean per-action energy (Joules) from Table III of "Beyond Tokens"
-OFFLINE_ACTION_JOULES = {
+logger = logging.getLogger(__name__)
+
+COST_TABLE_PATH = "data/meta/cost_table.json"
+
+# Legacy mean per-action energy (Joules) from Table III (Qwen2.5-3B/32B + CPU IndexFlatIP).
+# Used ONLY as a fallback when data/meta/cost_table.json has not been calibrated yet.
+LEGACY_OFFLINE_ACTION_JOULES: Dict[str, Dict[int, float]] = {
     "hotpot": {
         actions.ACTION_GEN_SLM: 347.9,
         actions.ACTION_GEN_LLM: 640.8,
         actions.ACTION_RET_KEY: 342.0,
         actions.ACTION_RET_VEC: 1321.3,
         actions.ACTION_RSN_SLM: 433.7,
-        actions.ACTION_RSN_LLM: 1242.5,  # Proxy: DEC_LLM (32B reasoning pass)
+        actions.ACTION_RSN_LLM: 1242.5,
         actions.ACTION_DEC_LLM: 1242.5,
         actions.ACTION_DEC_RSN: 2149.7,
         actions.ACTION_ABORT:   0.0,
@@ -37,21 +47,148 @@ OFFLINE_ACTION_JOULES = {
     },
 }
 
-DEFAULT_ACTION_JOULES = {
-    aid: sum(OFFLINE_ACTION_JOULES[ds][aid] for ds in OFFLINE_ACTION_JOULES) / 3.0
-    for aid in OFFLINE_ACTION_JOULES["hotpot"]
+# Preserve backwards-compatible symbol name
+OFFLINE_ACTION_JOULES = LEGACY_OFFLINE_ACTION_JOULES
+
+DEFAULT_ACTION_JOULES: Dict[int, float] = {
+    aid: sum(LEGACY_OFFLINE_ACTION_JOULES[ds][aid] for ds in LEGACY_OFFLINE_ACTION_JOULES) / 3.0
+    for aid in LEGACY_OFFLINE_ACTION_JOULES["hotpot"]
 }
 
-def get_offline_step_joules(dataset: str, action_id: int) -> float:
+_DATASET_ALIASES = {
+    "hotpotqa": "hotpot",
+    "natural_questions": "nq",
+    "naturalquestion": "nq",
+    "natural_question": "nq",
+    "nq_open": "nq",
+    "squad_v1": "squad",
+    "squad_v2": "squad",
+}
+
+_CACHE: Dict[str, object] = {
+    "path": None,
+    "mtime": None,
+    "datasets": None,
+    "default": None,
+}
+_WARNED_LEGACY_FALLBACK = False
+
+
+def normalize_dataset_key(dataset: Optional[str]) -> str:
     ds_key = (dataset or "hotpot").lower().strip().replace("-", "_").replace(" ", "_")
-    aliases = {
-        "hotpotqa": "hotpot",
-        "natural_questions": "nq",
-        "naturalquestion": "nq",
-        "natural_question": "nq",
-        "squad_v1": "squad",
-        "squad_v2": "squad",
-    }
-    ds_key = aliases.get(ds_key, ds_key)
-    table = OFFLINE_ACTION_JOULES.get(ds_key, DEFAULT_ACTION_JOULES)
+    return _DATASET_ALIASES.get(ds_key, ds_key)
+
+
+def _coerce_action_map(raw_map: dict) -> Dict[int, float]:
+    out: Dict[int, float] = {}
+    for k, v in raw_map.items():
+        try:
+            aid = int(k)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(v, dict):
+            if "mean_joules" in v:
+                out[aid] = float(v["mean_joules"])
+            elif "joules" in v:
+                out[aid] = float(v["joules"])
+        else:
+            out[aid] = float(v)
+    return out
+
+
+def _parse_cost_table_payload(payload: dict) -> Tuple[Dict[str, Dict[int, float]], Dict[int, float]]:
+    """
+    Parse data/meta/cost_table.json in either format:
+      1. Per-dataset calibrated schema:
+         {"datasets": {"hotpot": {"0": ...}, "squad": {...}, "nq": {...}}, "default": {...}, "metadata": {...}}
+         or {"hotpot": {"0": ...}, "squad": {...}, "nq": {...}}
+      2. Legacy flat schema:
+         {"0": 12.3, "1": 45.6, ...}
+    """
+    datasets_map: Dict[str, Dict[int, float]] = {}
+    default_map: Dict[int, float] = {}
+
+    if not isinstance(payload, dict) or not payload:
+        return datasets_map, default_map
+
+    if isinstance(payload.get("datasets"), dict):
+        for ds_name, raw_tbl in payload["datasets"].items():
+            if isinstance(raw_tbl, dict):
+                coerced = _coerce_action_map(raw_tbl)
+                if coerced:
+                    datasets_map[normalize_dataset_key(ds_name)] = coerced
+        if isinstance(payload.get("default"), dict):
+            default_map = _coerce_action_map(payload["default"])
+    else:
+        # Check whether keys look like flat action IDs ("0", "1", ...) or dataset names
+        flat_attempt = _coerce_action_map(payload)
+        if flat_attempt:
+            default_map = flat_attempt
+        else:
+            for ds_name, raw_tbl in payload.items():
+                if ds_name == "metadata" or not isinstance(raw_tbl, dict):
+                    continue
+                coerced = _coerce_action_map(raw_tbl)
+                if coerced:
+                    if ds_name == "default":
+                        default_map = coerced
+                    else:
+                        datasets_map[normalize_dataset_key(ds_name)] = coerced
+
+    if not default_map and datasets_map:
+        all_aids = {aid for tbl in datasets_map.values() for aid in tbl}
+        for aid in all_aids:
+            vals = [tbl[aid] for tbl in datasets_map.values() if aid in tbl]
+            if vals:
+                default_map[aid] = sum(vals) / len(vals)
+
+    return datasets_map, default_map
+
+
+def reload_cost_table(path: str = COST_TABLE_PATH) -> Tuple[Dict[str, Dict[int, float]], Dict[int, float]]:
+    """Load (or reload if file mtime changed) calibrated costs from disk."""
+    global _WARNED_LEGACY_FALLBACK
+
+    abs_path = os.path.abspath(path)
+    if not os.path.isfile(abs_path):
+        _CACHE.update({"path": abs_path, "mtime": None, "datasets": {}, "default": {}})
+        if not _WARNED_LEGACY_FALLBACK:
+            logger.warning(
+                "Calibrated cost table not found at %s; falling back to legacy Qwen/FlatIP Table III costs. "
+                "Run `python scripts/01c_calibrate.py` before RL sweeps.",
+                path,
+            )
+            _WARNED_LEGACY_FALLBACK = True
+        return {}, {}
+
+    mtime = os.path.getmtime(abs_path)
+    if _CACHE["path"] == abs_path and _CACHE["mtime"] == mtime and _CACHE["datasets"] is not None:
+        return _CACHE["datasets"], _CACHE["default"]  # type: ignore[return-value]
+
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        datasets_map, default_map = _parse_cost_table_payload(payload)
+        _CACHE.update({
+            "path": abs_path,
+            "mtime": mtime,
+            "datasets": datasets_map,
+            "default": default_map,
+        })
+        return datasets_map, default_map
+    except Exception as exc:
+        logger.warning("Failed to parse %s (%s); falling back to legacy Table III costs.", path, exc)
+        return {}, {}
+
+
+def get_offline_step_joules(dataset: str, action_id: int, cost_table_path: str = COST_TABLE_PATH) -> float:
+    ds_key = normalize_dataset_key(dataset)
+    cal_datasets, cal_default = reload_cost_table(cost_table_path)
+
+    if ds_key in cal_datasets and action_id in cal_datasets[ds_key]:
+        return float(cal_datasets[ds_key][action_id])
+    if action_id in cal_default:
+        return float(cal_default[action_id])
+
+    table = LEGACY_OFFLINE_ACTION_JOULES.get(ds_key, DEFAULT_ACTION_JOULES)
     return float(table.get(action_id, 0.0))

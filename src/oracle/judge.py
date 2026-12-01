@@ -3,6 +3,7 @@ import collections
 import logging
 import re
 from difflib import SequenceMatcher
+from typing import Sequence, Union
 
 from src.agent.workers import llm_worker
 
@@ -58,7 +59,27 @@ class SoftJudge:
         # Short refusal words matched only on whole-word boundaries (not substrings like "anemone" or "annulled")
         self.exact_refusal_words = {"none", "null"}
 
-    def judge(self, prediction: str, ground_truth: str, question: str) -> tuple[bool, str]:
+    def judge(self, prediction: str, ground_truth: Union[str, Sequence[str]], question: str) -> tuple[bool, str]:
+        if isinstance(ground_truth, (list, tuple, set)):
+            refs = [str(gt) for gt in ground_truth if gt is not None and str(gt).strip()]
+            if not refs:
+                refs = [""]
+            best_reason = "Tier 2 (F1=0.00)"
+            best_f1 = -1.0
+            for ref in refs:
+                ok, reason = self._judge_single(prediction, ref, question)
+                if ok:
+                    return True, reason
+                if reason in ("Refusal", "Repeated Question, Parroting"):
+                    return False, reason
+                score = f1_score(prediction, ref)
+                if score > best_f1:
+                    best_f1 = score
+                    best_reason = reason
+            return False, best_reason
+        return self._judge_single(prediction, str(ground_truth or ""), question)
+
+    def _judge_single(self, prediction: str, ground_truth: str, question: str) -> tuple[bool, str]:
         norm_pred = normalize_answer(prediction)
         norm_gt = normalize_answer(ground_truth)
         norm_q = normalize_answer(question)

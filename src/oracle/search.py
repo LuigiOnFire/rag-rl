@@ -15,24 +15,14 @@ logging.getLogger().setLevel(logging.INFO)
 trace_logger = logging.getLogger("LLM_TRACE")
 trace_logger.addHandler(logging.NullHandler())
 
-# Load Cost Table
-try:
-    with open("data/meta/cost_table.json", "r") as f:
-        COST_TABLE = json.load(f)
-except FileNotFoundError:
-    logging.warning("cost_table.json not found. Falling back to offline action energy table.")
-    COST_TABLE = {}
-
-def get_cost(action_id: int) -> float:
-    if str(action_id) in COST_TABLE:
-        return float(COST_TABLE[str(action_id)])
-    return get_offline_step_joules("hotpot", action_id)
+def get_cost(action_id: int, dataset: str = "hotpot") -> float:
+    return get_offline_step_joules(dataset, action_id)
 
 # Average number of subqueries assumed for decompose strategies when ranking cost.
 # Tune this to match your typical multi-hop question depth.
 AVG_DECOMPOSE_SUBQUERIES = 3
 
-def strategy_cost(strategy: list) -> float:
+def strategy_cost(strategy: list, dataset: str = "hotpot") -> float:
     """
     Estimate the total expected Joule cost for a WaterfallOracle strategy.
     
@@ -43,9 +33,9 @@ def strategy_cost(strategy: list) -> float:
     total = 0.0
     for entry in strategy:
         if isinstance(entry, tuple):
-            total += AVG_DECOMPOSE_SUBQUERIES * sum(get_cost(a) for a in entry)
+            total += AVG_DECOMPOSE_SUBQUERIES * sum(get_cost(a, dataset=dataset) for a in entry)
         else:
-            total += get_cost(entry)
+            total += get_cost(entry, dataset=dataset)
     return total
 
 class OracleInterface:
@@ -313,9 +303,15 @@ class WaterfallOracle(OracleInterface):
         else:
             raise ValueError("start_state_params must be a GreenState dict.")
         
+        # Sort strategies cheapest-first using the active dataset's calibrated costs
+        dataset_name = template_state.get("dataset", "hotpot")
+        ordered_strategies = sorted(
+            self.STRATEGIES,
+            key=lambda s: strategy_cost(s, dataset=dataset_name),
+        )
+
         # Then, run through each strategy
-        # The strategies are defined as class variables
-        for strategy_idx, strategy in enumerate(self.STRATEGIES):
+        for strategy_idx, strategy in enumerate(ordered_strategies):
             logging.debug(f"Waterfall: Attempting Strategy {strategy_idx} - {strategy}")
             
             # First, copy the state
@@ -454,12 +450,21 @@ class WaterfallOracle(OracleInterface):
         [actions.ACTION_GEN_LLM],
 
         # -------------------------------------------------------------------------
-        # Route 2: Keyword -> SLM (~690 J)
-        # Covers: ACTION_RET_KEY (2)
+        # Route 2: Keyword -> SLM
+        # Covers: ACTION_RET_KEY (2) + ACTION_GEN_SLM (0)
         # -------------------------------------------------------------------------
         [
             actions.ACTION_RET_KEY, 
             actions.ACTION_GEN_SLM
+        ],
+
+        # -------------------------------------------------------------------------
+        # Route 2b: Keyword -> LLM (primary cheap-RAG Pareto anchor)
+        # Covers: ACTION_RET_KEY (2) + ACTION_GEN_LLM (1)
+        # -------------------------------------------------------------------------
+        [
+            actions.ACTION_RET_KEY,
+            actions.ACTION_GEN_LLM
         ],
 
         # -------------------------------------------------------------------------

@@ -59,6 +59,7 @@ class TwoWikiStreamer(BaseStreamer):
             "id": row.get("_id", row.get("id", "")),
             "question": row["question"],
             "answer": row["answer"],
+            "answers": [row["answer"]],
             "gold_titles": [], # Store titles of supporting facts
             "corpus": []       # Empty if fullwiki
         }

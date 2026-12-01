@@ -124,9 +124,9 @@ def main():
     )
     parser.add_argument(
         "--index-type",
-        default="ivf",
+        default="hnsw",
         choices=["flat", "ivf", "hnsw"],
-        help="Index topology: flat (exact), ivf (inverted file), or hnsw (graph)"
+        help="Index topology: flat (exact), ivf (inverted file), or hnsw (graph; default: hnsw)"
     )
     parser.add_argument(
         "--out-faiss",

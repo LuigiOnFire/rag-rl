@@ -61,11 +61,13 @@ class SQuADStreamer(BaseStreamer):
         # SQuAD provides: question, id, answers (list of dicts with 'text' and 'answer_start')
         answers = row.get("answers", {})
         answer_texts = answers.get("text", []) if isinstance(answers, dict) else []
-        
+        unique_answers = list(dict.fromkeys(a for a in answer_texts if isinstance(a, str) and a.strip()))
+
         processed = {
             "id": row.get("id", ""),
             "question": row.get("question", ""),
-            "answer": answer_texts[0] if answer_texts else "",
+            "answer": unique_answers[0] if unique_answers else "",
+            "answers": unique_answers if unique_answers else [""],
             "gold_titles": [],
             "corpus": []  # SQuAD has no context corpus
         }

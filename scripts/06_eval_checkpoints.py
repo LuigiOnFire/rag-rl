@@ -25,7 +25,7 @@ import string
 import logging
 import argparse
 from collections import Counter
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -37,15 +37,14 @@ sys.path.append(os.getcwd())
 from src.data.loader import MixedStreamer
 from src.env.state import GreenState, create_initial_state, get_active_subquery
 from src.env.retriever import GlobalRetriever
-from src.env.engine import GreenEngine
+from src.env.engine import GreenEngine, corpus_type_for_dataset
 from src.agent import actions
 from src.agent.prompts import format_state_for_prompt
 from src.oracle.judge import SoftJudge
 
 SFT_MODEL_PATH     = "models/green-rag-sft-v1"
-BASE_MODEL_ID      = os.getenv("SLM_MODEL", "Qwen/Qwen2.5-3B-Instruct")
-if BASE_MODEL_ID in ("qwen2.5:3b", "qwen2.5"):
-    BASE_MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
+# Director backbone is explicitly decoupled from Ollama's SLM_MODEL worker env var.
+BASE_MODEL_ID      = os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct")
 
 MAX_STEPS_PER_TRAJ = 15
 
@@ -96,22 +95,34 @@ def normalize_answer(s: str) -> str:
     return white_space_fix(remove_articles(remove_punc(s.lower())))
 
 
-def compute_em(prediction: str, ground_truth: str) -> float:
-    return float(normalize_answer(prediction) == normalize_answer(ground_truth))
+def _as_ref_list(ground_truth: Union[str, Sequence[str]]) -> List[str]:
+    if isinstance(ground_truth, (list, tuple, set)):
+        refs = [str(g) for g in ground_truth if g is not None and str(g).strip()]
+        return refs if refs else [""]
+    return [str(ground_truth or "")]
 
 
-def compute_f1(prediction: str, ground_truth: str) -> float:
+def compute_em(prediction: str, ground_truth: Union[str, Sequence[str]]) -> float:
+    norm_pred = normalize_answer(prediction)
+    return max(float(norm_pred == normalize_answer(gt)) for gt in _as_ref_list(ground_truth))
+
+
+def compute_f1(prediction: str, ground_truth: Union[str, Sequence[str]]) -> float:
     pred_tokens = normalize_answer(prediction).split()
-    gold_tokens = normalize_answer(ground_truth).split()
-    if len(pred_tokens) == 0 or len(gold_tokens) == 0:
-        return float(pred_tokens == gold_tokens)
-    common = Counter(pred_tokens) & Counter(gold_tokens)
-    num_same = sum(common.values())
-    if num_same == 0:
-        return 0.0
-    precision = num_same / len(pred_tokens)
-    recall = num_same / len(gold_tokens)
-    return (2.0 * precision * recall) / (precision + recall)
+
+    def _single_f1(gt: str) -> float:
+        gold_tokens = normalize_answer(gt).split()
+        if len(pred_tokens) == 0 or len(gold_tokens) == 0:
+            return float(pred_tokens == gold_tokens)
+        common = Counter(pred_tokens) & Counter(gold_tokens)
+        num_same = sum(common.values())
+        if num_same == 0:
+            return 0.0
+        precision = num_same / len(pred_tokens)
+        recall = num_same / len(gold_tokens)
+        return (2.0 * precision * recall) / (precision + recall)
+
+    return max(_single_f1(gt) for gt in _as_ref_list(ground_truth))
 
 
 def is_abstention(prediction: str) -> bool:
@@ -171,6 +182,16 @@ def get_valid_action_mask(state: GreenState, device: torch.device) -> torch.Tens
     return mask
 
 
+def build_action_mask(
+    state: GreenState,
+    device: torch.device,
+    use_action_mask: bool = False,
+) -> torch.Tensor:
+    if use_action_mask:
+        return get_valid_action_mask(state, device)
+    return torch.ones(9, dtype=torch.bool, device=device)
+
+
 def greedy_action(
     model,
     tokenizer,
@@ -194,6 +215,7 @@ def rollout_greedy(
     engine: GreenEngine,
     initial_state: GreenState,
     device: torch.device,
+    use_action_mask: bool = False,
 ) -> Tuple[List[int], GreenState, bool]:
     model.eval()
     state = copy.deepcopy(initial_state)
@@ -201,8 +223,8 @@ def rollout_greedy(
     format_valid = False
 
     for _ in range(MAX_STEPS_PER_TRAJ):
-        prompt = format_state_for_prompt(state) + " Action: "
-        valid_mask = get_valid_action_mask(state, device)
+        prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
+        valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
         action_id = greedy_action(model, tokenizer, prompt, valid_mask, device)
         action_ids.append(action_id)
 
@@ -229,23 +251,17 @@ def rollout_fixed_policy(
     action_ids = []
     format_valid = False
 
-    if policy_type == "fixed_2_1":
-        plan = [actions.ACTION_RET_KEY, actions.ACTION_GEN_LLM]
-        for aid in plan:
-            action_ids.append(aid)
-            try:
-                state = engine.step(state, aid)
-                format_valid = True
-            except Exception as exc:
-                logger.warning("Engine step error (%s): %s", policy_type, exc)
-                break
-            if state.get("status") in ("SOLVED", "FAILED"):
-                break
-        return action_ids, state, format_valid
+    fixed_plans = {
+        "direct_slm": [actions.ACTION_GEN_SLM],
+        "direct_llm": [actions.ACTION_GEN_LLM],
+        "fixed_2_0":  [actions.ACTION_RET_KEY, actions.ACTION_GEN_SLM],
+        "fixed_2_1":  [actions.ACTION_RET_KEY, actions.ACTION_GEN_LLM],
+        "fixed_3_1":  [actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM],
+        "ircot":      [actions.ACTION_RET_KEY, actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM],
+    }
 
-    if policy_type == "fixed_3_1":
-        plan = [actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM]
-        for aid in plan:
+    if policy_type in fixed_plans:
+        for aid in fixed_plans[policy_type]:
             action_ids.append(aid)
             try:
                 state = engine.step(state, aid)
@@ -314,14 +330,21 @@ def summarize_records(
     multi_step_pct = float(np.mean([r["is_multi_hop"] for r in records])) * 100.0
 
     # Action shares
-    action_counts = {"generate": 0, "keyword": 0, "dense": 0, "decompose": 0, "reason": 0}
+    action_counts = {
+        "gen_slm": 0, "gen_llm": 0, "generate": 0,
+        "keyword": 0, "dense": 0, "decompose": 0, "reason": 0, "fail": 0,
+    }
     total_actions = 0
     path_counter = Counter()
     for r in records:
         path_counter[r["path_str"]] += 1
         for aid in r["action_ids"]:
             total_actions += 1
-            if aid in _GENERATE_IDS:
+            if aid == actions.ACTION_GEN_SLM:
+                action_counts["gen_slm"] += 1
+                action_counts["generate"] += 1
+            elif aid == actions.ACTION_GEN_LLM:
+                action_counts["gen_llm"] += 1
                 action_counts["generate"] += 1
             elif aid in _KEYWORD_IDS:
                 action_counts["keyword"] += 1
@@ -331,6 +354,8 @@ def summarize_records(
                 action_counts["decompose"] += 1
             elif aid in _REASON_IDS:
                 action_counts["reason"] += 1
+            elif aid == actions.ACTION_FAIL:
+                action_counts["fail"] += 1
 
     safe_total = max(1, total_actions)
     top_paths = ", ".join(f"`[{p}]` ({c})" for p, c in path_counter.most_common(4))
@@ -393,10 +418,13 @@ def summarize_records(
         "avg_steps": avg_steps,
         "timeout_pct": timeout_pct,
         "multi_step_pct": multi_step_pct,
+        "gen_slm_pct": (action_counts["gen_slm"] / safe_total) * 100.0,
+        "gen_llm_pct": (action_counts["gen_llm"] / safe_total) * 100.0,
         "keyword_pct": (action_counts["keyword"] / safe_total) * 100.0,
         "dense_pct": (action_counts["dense"] / safe_total) * 100.0,
         "reason_pct": (action_counts["reason"] / safe_total) * 100.0,
         "decompose_pct": (action_counts["decompose"] / safe_total) * 100.0,
+        "fail_pct": (action_counts["fail"] / safe_total) * 100.0,
         # Stratification
         "single_hop_count": len(sh_recs),
         "single_hop_acc": sh_acc,
@@ -428,6 +456,7 @@ def evaluate_policy(
     tokenizer=None,
     fixed_policy_type: Optional[str] = None,
     ref_2_1_records: Optional[List[Dict[str, Any]]] = None,
+    use_action_mask: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
@@ -439,6 +468,7 @@ def evaluate_policy(
     for idx, sample in enumerate(eval_samples):
         question = sample["question"]
         ground_truth = sample["answer"]
+        gold_refs = sample.get("answers") or [ground_truth]
         init_state = create_initial_state(
             question,
             ground_truth,
@@ -452,7 +482,7 @@ def evaluate_policy(
             )
         else:
             action_ids, final_state, format_valid = rollout_greedy(
-                model, tokenizer, engine, init_state, device
+                model, tokenizer, engine, init_state, device, use_action_mask=use_action_mask
             )
         q_latency = time.perf_counter() - t_q0
 
@@ -465,9 +495,9 @@ def evaluate_policy(
             em_score = 0.0
             f1_score = 0.0
         else:
-            is_correct, _ = _judge.judge(final_answer, ground_truth, question)
-            em_score = compute_em(final_answer, ground_truth)
-            f1_score = compute_f1(final_answer, ground_truth)
+            is_correct, _ = _judge.judge(final_answer, gold_refs, question)
+            em_score = compute_em(final_answer, gold_refs)
+            f1_score = compute_f1(final_answer, gold_refs)
 
         joules = float(final_state.get("total_joules", 0.0)) if final_state else 0.0
         path_str = " -> ".join(str(a) for a in action_ids)
@@ -581,6 +611,66 @@ def build_abstention_cascade_baseline(
     return summary, cascade_records
 
 
+def build_offline_oracle_baseline(
+    dataset: str,
+    candidate_route_records: List[List[Dict[str, Any]]],
+    ref_2_1_records: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """
+    Post-hoc Offline Optimal (Waterfall Oracle): selects the lowest-energy correct
+    static trajectory per query (or lowest-energy candidate if none solved it).
+    Sets the theoretical Pareto frontier across the evaluated static route pool.
+    """
+    if not candidate_route_records:
+        raise ValueError("candidate_route_records must be non-empty.")
+
+    n = len(candidate_route_records[0])
+    oracle_records: List[Dict[str, Any]] = []
+    for i in range(n):
+        candidates_i = [route[i] for route in candidate_route_records if i < len(route)]
+        solved_i = [r for r in candidates_i if r.get("is_correct")]
+        chosen = (
+            min(solved_i, key=lambda r: float(r.get("joules", 0.0)))
+            if solved_i
+            else min(candidates_i, key=lambda r: float(r.get("joules", 0.0)))
+        )
+        rec = copy.deepcopy(chosen)
+        rec["oracle_selected_policy"] = chosen.get("label", "")
+        rec["label"] = "Offline Optimal (Waterfall Oracle)"
+        oracle_records.append(rec)
+
+    summary = summarize_records(
+        dataset=dataset,
+        label="Offline Optimal (Waterfall Oracle)",
+        records=oracle_records,
+        elapsed_sec=0.0,
+        ref_2_1_records=ref_2_1_records,
+    )
+    return summary, oracle_records
+
+
+def run_cold_start_warmup(retriever: GlobalRetriever, dataset: str, sample: Dict[str, Any]) -> None:
+    """
+    Execute an untimed throwaway warm-up pass (Lucene + FAISS HNSW + SLM + LLM)
+    before live CodeCarbon telemetry capture so cold-start loads do not skew Query 0.
+    """
+    logger.info("[%s] Running untimed cold-start warm-up query before CodeCarbon profiling...", dataset)
+    warmup_engine = GreenEngine(retriever=retriever, offline_energy=True)
+    state = create_initial_state(sample["question"], sample.get("answer", ""), dataset=dataset)
+    for aid in (
+        actions.ACTION_RET_KEY,
+        actions.ACTION_RET_VEC,
+        actions.ACTION_GEN_SLM,
+        actions.ACTION_GEN_LLM,
+    ):
+        try:
+            state = warmup_engine.step(state, aid)
+        except Exception as exc:
+            logger.warning("Warm-up step %s failed: %s", actions.get_action_name(aid), exc)
+        if state.get("status") in ("SOLVED", "FAILED"):
+            state = create_initial_state(sample["question"], sample.get("answer", ""), dataset=dataset)
+
+
 def save_incremental_json(
     summary_results: List[Dict[str, Any]],
     per_query_all: Dict[str, List[Dict[str, Any]]],
@@ -598,19 +688,26 @@ def save_incremental_json(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate GreenRAG GRPO Checkpoints")
+    parser = argparse.ArgumentParser(description="Evaluate Thrifty RAG (GreenRAG) Baselines & Checkpoints")
     parser.add_argument("--num_samples", type=int, default=200)
+    parser.add_argument("--offset", type=int, default=0, help="Skip first N shuffled samples (for disjoint held-out test splits)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip_sft", action="store_true", help="Skip evaluating SFT step_0 baseline")
-    parser.add_argument("--skip_baselines", action="store_true", help="Skip static [2->1], [3->1], and Decompose baselines")
+    parser.add_argument("--skip_baselines", action="store_true", help="Skip static and heuristic baselines")
+    parser.add_argument(
+        "--baselines",
+        choices=["all", "core"],
+        default="all",
+        help="Static baseline suite: 'all' (Direct SLM/LLM, [2->0], [2->1], [3->1], IRCoT, Decompose, Cascade, Oracle) or 'core' ([2->1], [3->1], Decompose, Cascade)",
+    )
     parser.add_argument("--checkpoints", nargs="*", default=[], help="Optional list of GRPO checkpoint paths")
-    parser.add_argument("--output_json", type=str, default="results/eval_v9_full.json")
+    parser.add_argument("--output_json", type=str, default="results/eval_thrifty_rag.json")
     parser.add_argument(
         "--datasets",
         nargs="+",
         choices=["hotpot", "squad", "nq"],
         default=None,
-        help="One or more datasets to evaluate on (e.g., --datasets hotpot squad)",
+        help="One or more datasets to evaluate on (e.g., --datasets hotpot squad nq)",
     )
     parser.add_argument(
         "--dataset",
@@ -625,42 +722,74 @@ def main():
         action="store_true",
         help="Use per-action offline Joule costs instead of live hardware measurements",
     )
+    parser.add_argument(
+        "--no-warmup",
+        "--no_warmup",
+        dest="no_warmup",
+        action="store_true",
+        help="Disable the untimed cold-start warm-up query prior to live CodeCarbon capture",
+    )
+    parser.add_argument(
+        "--use-action-mask",
+        "--use_action_mask",
+        dest="use_action_mask",
+        action="store_true",
+        default=False,
+        help="Enable subquery state-machine action masking during policy rollouts (default: disabled)",
+    )
+    parser.add_argument(
+        "--no-action-mask",
+        "--no_action_mask",
+        dest="use_action_mask",
+        action="store_false",
+        help="Disable subquery state-machine action masking (default)",
+    )
     args = parser.parse_args()
 
     target_datasets = args.datasets if args.datasets else [args.dataset]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Load Base Model (+ SFT Adapter if present & requested) ONCE across all datasets
+    # Lazy-load Director backbone ONLY if SFT or GRPO checkpoints will actually be evaluated
     has_sft = os.path.isdir(SFT_MODEL_PATH)
-    tokenizer_source = SFT_MODEL_PATH if (has_sft and not args.skip_sft) else BASE_MODEL_ID
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    logger.info("Loading Base Model in BF16: %s...", BASE_MODEL_ID)
-    base_model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL_ID,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-    )
-
+    need_router_model = (not args.skip_sft and has_sft) or bool(args.checkpoints)
+    tokenizer = None
+    base_model = None
     model = None
-    if has_sft and not args.skip_sft:
-        model = PeftModel.from_pretrained(
-            base_model, SFT_MODEL_PATH, adapter_name="sft_base", is_trainable=False
+
+    if need_router_model:
+        tokenizer_source = SFT_MODEL_PATH if (has_sft and not args.skip_sft) else BASE_MODEL_ID
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        logger.info("Loading Director Base Model in BF16: %s...", BASE_MODEL_ID)
+        base_model = AutoModelForCausalLM.from_pretrained(
+            BASE_MODEL_ID,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
         )
+
+        if has_sft and not args.skip_sft:
+            model = PeftModel.from_pretrained(
+                base_model, SFT_MODEL_PATH, adapter_name="sft_base", is_trainable=False
+            )
+    else:
+        logger.info("Baseline-only evaluation mode: skipping Director GPU model load.")
 
     all_summaries: List[Dict[str, Any]] = []
     all_per_query: Dict[str, List[Dict[str, Any]]] = {}
 
     for ds in target_datasets:
         logger.info("\n" + "#" * 90)
-        logger.info("### STARTING EVALUATION ON DATASET: %s (N=%d, seed=%d)", ds.upper(), args.num_samples, args.seed)
+        logger.info(
+            "### STARTING EVALUATION ON DATASET: %s (N=%d, offset=%d, seed=%d)",
+            ds.upper(), args.num_samples, args.offset, args.seed,
+        )
         logger.info("#" * 90)
 
         # Clear cached retriever instances when switching corpora to save RAM/VRAM
         GlobalRetriever._instances.clear()
-        corpus_type = "fullwiki" if ds == "hotpot" else "squad_wiki"
+        corpus_type = corpus_type_for_dataset(ds)
         dataset_config = (
             {"setting": "fullwiki", "split": "validation"}
             if ds == "hotpot"
@@ -675,15 +804,23 @@ def main():
             configs={ds: dataset_config},
         )
         eval_iter = eval_streamer.stream()
+        # Advance past offset for non-overlapping held-out test splits
+        for _ in range(max(0, args.offset)):
+            try:
+                next(eval_iter)
+            except StopIteration:
+                break
         eval_samples = []
         for _ in range(args.num_samples):
             try:
                 eval_samples.append(next(eval_iter))
             except StopIteration:
                 break
-        logger.info("Loaded %d validation samples for %s.", len(eval_samples), ds)
+        logger.info("Loaded %d validation samples for %s (offset=%d).", len(eval_samples), ds, args.offset)
 
         retriever = GlobalRetriever.get_instance(corpus_type=corpus_type, index_type="hnsw")
+        if not args.offline_energy and not args.no_warmup and eval_samples:
+            run_cold_start_warmup(retriever, ds, eval_samples[0])
         engine = GreenEngine(retriever=retriever, offline_energy=args.offline_energy)
 
         try:
@@ -691,6 +828,8 @@ def main():
 
             # 1. Deterministic Baselines (Run Fixed [2->1] first so it serves as the Rescue Reference)
             if not args.skip_baselines:
+                static_route_records: List[List[Dict[str, Any]]] = []
+
                 logger.info("=== [%s] Evaluating Fixed [2 -> 1] (Lexical -> LLM) ===", ds)
                 res_2_1, rec_2_1 = evaluate_policy(
                     dataset=ds,
@@ -701,9 +840,32 @@ def main():
                     fixed_policy_type="fixed_2_1",
                 )
                 ref_2_1_records = rec_2_1
+                static_route_records.append(rec_2_1)
                 all_summaries.append(res_2_1)
                 all_per_query[f"{ds}::Fixed [2 -> 1] (Key->LLM)"] = rec_2_1
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
+
+                if args.baselines == "all":
+                    extra_static = [
+                        ("direct_slm", "Direct SLM [0]"),
+                        ("direct_llm", "Direct LLM [1]"),
+                        ("fixed_2_0",  "Fixed [2 -> 0] (Key->SLM)"),
+                    ]
+                    for ptype, plabel in extra_static:
+                        logger.info("=== [%s] Evaluating %s ===", ds, plabel)
+                        res_p, rec_p = evaluate_policy(
+                            dataset=ds,
+                            label=plabel,
+                            engine=engine,
+                            eval_samples=eval_samples,
+                            device=device,
+                            fixed_policy_type=ptype,
+                            ref_2_1_records=ref_2_1_records,
+                        )
+                        static_route_records.append(rec_p)
+                        all_summaries.append(res_p)
+                        all_per_query[f"{ds}::{plabel}"] = rec_p
+                        save_incremental_json(all_summaries, all_per_query, args.output_json)
 
                 logger.info("=== [%s] Evaluating Fixed [3 -> 1] (Dense -> LLM) ===", ds)
                 res_3_1, rec_3_1 = evaluate_policy(
@@ -715,9 +877,26 @@ def main():
                     fixed_policy_type="fixed_3_1",
                     ref_2_1_records=ref_2_1_records,
                 )
+                static_route_records.append(rec_3_1)
                 all_summaries.append(res_3_1)
                 all_per_query[f"{ds}::Fixed [3 -> 1] (Vec->LLM)"] = rec_3_1
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
+
+                if args.baselines == "all":
+                    logger.info("=== [%s] Evaluating Iterative Multi-Hop [2->4->3->1] (IRCoT-style) ===", ds)
+                    res_ircot, rec_ircot = evaluate_policy(
+                        dataset=ds,
+                        label="Iterative Multi-Hop [2->4->3->1]",
+                        engine=engine,
+                        eval_samples=eval_samples,
+                        device=device,
+                        fixed_policy_type="ircot",
+                        ref_2_1_records=ref_2_1_records,
+                    )
+                    static_route_records.append(rec_ircot)
+                    all_summaries.append(res_ircot)
+                    all_per_query[f"{ds}::Iterative Multi-Hop [2->4->3->1]"] = rec_ircot
+                    save_incremental_json(all_summaries, all_per_query, args.output_json)
 
                 logger.info("=== [%s] Evaluating Fixed Decompose [6 -> (3->5->1)* -> 1] ===", ds)
                 res_dec, rec_dec = evaluate_policy(
@@ -729,6 +908,7 @@ def main():
                     fixed_policy_type="fixed_decompose",
                     ref_2_1_records=ref_2_1_records,
                 )
+                static_route_records.append(rec_dec)
                 all_summaries.append(res_dec)
                 all_per_query[f"{ds}::Fixed Decompose (Full Multi-Hop)"] = rec_dec
 
@@ -736,6 +916,13 @@ def main():
                 res_casc, rec_casc = build_abstention_cascade_baseline(ds, rec_2_1, rec_dec)
                 all_summaries.append(res_casc)
                 all_per_query[f"{ds}::Heuristic Cascade ([2->1] -> Dec)"] = rec_casc
+
+                # Post-hoc Offline Optimal (Waterfall Oracle) across all static routes
+                res_orc, rec_orc = build_offline_oracle_baseline(
+                    ds, static_route_records, ref_2_1_records=ref_2_1_records
+                )
+                all_summaries.append(res_orc)
+                all_per_query[f"{ds}::Offline Optimal (Waterfall Oracle)"] = rec_orc
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
 
             # 2. Evaluate SFT Baseline (Step 0)
@@ -751,6 +938,7 @@ def main():
                     adapter_name="sft_base",
                     tokenizer=tokenizer,
                     ref_2_1_records=ref_2_1_records,
+                    use_action_mask=args.use_action_mask,
                 )
                 all_summaries.append(res_sft)
                 all_per_query[f"{ds}::SFT (step_0)"] = rec_sft
@@ -786,6 +974,7 @@ def main():
                     adapter_name=adapter_name,
                     tokenizer=tokenizer,
                     ref_2_1_records=ref_2_1_records,
+                    use_action_mask=args.use_action_mask,
                 )
                 all_summaries.append(res)
                 all_per_query[f"{ds}::{label}"] = rec

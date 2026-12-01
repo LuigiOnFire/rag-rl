@@ -31,10 +31,10 @@ for noisy in ["fsspec", "urllib3", "filelock", "datasets", "transformers"]:
 logger = logging.getLogger(__name__)
 
 # --- CONFIG ---
-RAW_MODEL = os.getenv("SLM_MODEL", "Qwen/Qwen2.5-3B-Instruct")
-BASE_MODEL = "Qwen/Qwen2.5-3B-Instruct" if RAW_MODEL in ("qwen2.5:3b", "qwen2.5") else RAW_MODEL
+# Director backbone is explicitly decoupled from Ollama's SLM_MODEL worker env var.
+BASE_MODEL = os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct")
 ADAPTER_PATH = "models/green-rag-sft-v1"
-MAX_STEPS = 5
+MAX_STEPS = 15
 
 RUN_ID = time.strftime("%Y%m%d_%H%M%S")
 RUN_FILE = f"data/post_sft_tests/run_{RUN_ID}.log"
@@ -100,7 +100,7 @@ def get_action_token_tensor(tokenizer, device) -> torch.Tensor:
 
 
 def get_director_action(model, tokenizer, state: GreenState, temperature: float = 0.0) -> int:
-    prompt = format_state_for_prompt(state) + " Action: "
+    prompt = format_state_for_prompt(state, max_steps=MAX_STEPS) + " Action: "
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
 
     action_token_tensor = get_action_token_tensor(tokenizer, model.device)
@@ -169,8 +169,8 @@ def run_hotpot_episode(model, tokenizer, sample: dict):
 def main():
     model, tokenizer = load_director()
 
-    logger.info("Streaming 5 HotpotQA test samples...")
-    streamer = HotpotQAStreamer(split="train", limit=5)
+    logger.info("Streaming 5 HotpotQA validation samples (fullwiki)...")
+    streamer = HotpotQAStreamer(setting="fullwiki", split="validation", limit=5)
 
     for idx, sample in enumerate(streamer.stream()):
         print(f"\n>>> Running Episode {idx+1}/5 <<<")

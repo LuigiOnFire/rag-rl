@@ -4,19 +4,27 @@
 #SBATCH --partition=l40s
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=96G
+#SBATCH --mem=128G
 #SBATCH --gres=gpu:1
 #SBATCH --time=24:00:00
-#SBATCH --output=logs/%j_01b_dense_index.out 
+#SBATCH --output=logs/%j_01b_dense_index.out
 
-export $(grep -v '^#' ~/.env | xargs)
+set -euo pipefail
+mkdir -p logs
 
-# ---------------------------------------------------------
+if [ -f ~/.env ]; then
+    set -a
+    source ~/.env
+    set +a
+fi
+
+export HF_HOME="/scratch.hpc/$USER/.cache/huggingface"
+export APPTAINERENV_HF_HOME="$HF_HOME"
+
 # Argument 1: Corpus Selection (default: fullwiki)
-# ---------------------------------------------------------
 CORPUS_ARG="${1:-fullwiki}"
 case "$CORPUS_ARG" in
-    squad|squad_wiki)
+    squad|squad_wiki|dpr_wiki)
         CORPUS_TYPE="squad_wiki"
         ;;
     hotpot|fullwiki)
@@ -28,11 +36,8 @@ case "$CORPUS_ARG" in
         ;;
 esac
 
-# ---------------------------------------------------------
-# Argument 2: Index Topology (default: ivf)
-# Options: flat, ivf, hnsw
-# ---------------------------------------------------------
-INDEX_TYPE="${2:-ivf}"
+# Argument 2: Index Topology (default: hnsw)
+INDEX_TYPE="${2:-hnsw}"
 case "$INDEX_TYPE" in
     flat|ivf|hnsw)
         ;;
@@ -42,10 +47,6 @@ case "$INDEX_TYPE" in
         ;;
 esac
 
-# ---------------------------------------------------------
-# Output Path Configuration
-# ---------------------------------------------------------
-# Flat retains the legacy filename if needed, or appends the suffix
 if [[ "$INDEX_TYPE" == "flat" ]]; then
     OUT_FAISS="data/meta/retriever_dense_${CORPUS_TYPE}.faiss"
 else
@@ -57,11 +58,8 @@ if [[ -f "$OUT_FAISS" ]]; then
     exit 0
 fi
 
-# ---------------------------------------------------------
-# Execution via Apptainer
-# ---------------------------------------------------------
 apptainer exec --nv \
-    --bind /scratch.hpc/$USER:/scratch.hpc/$USER \
+    --bind "/scratch.hpc/$USER:/scratch.hpc/$USER" \
     --env-file ~/.env \
     pytorch_2.4.0-cuda12.1-cudnn9-devel.sif \
     bash -lc "

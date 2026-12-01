@@ -20,7 +20,9 @@ FORCE_DECOMP_RATE = 1
 
 def main():
     parser = argparse.ArgumentParser(description="Generate golden Oracle trajectories for SFT.")
-    parser.add_argument("--limit", type=int, default=500, help="Number of HotpotQA samples to process.")
+    parser.add_argument("--limit", type=int, default=500, help="Number of samples per dataset to process.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for deterministic sampling.")
+    parser.add_argument("--output-dir", type=str, default=None, help="Optional output run directory.")
     args = parser.parse_args()
 
     # Initialize Logging
@@ -36,7 +38,7 @@ def main():
 
     # Create Run Directory
     run_id = time.strftime("%Y%m%d_%H%M%S")
-    run_dir = f"data/trajectories/run_{run_id}"
+    run_dir = args.output_dir or f"data/trajectories/run_{run_id}"
     os.makedirs(run_dir, exist_ok=True)
     print(f"Run Directory: {run_dir}")
     
@@ -63,7 +65,13 @@ def main():
     }
     
     # Passing limit=50 here gives an even mix; limit gives 50 samples per active dataset = 150 total.
-    streamer = MixedStreamer(dataset_names=active_datasets, limit=args.limit, configs=dataset_configs)
+    streamer = MixedStreamer(
+        dataset_names=active_datasets,
+        limit=args.limit,
+        shuffle=True,
+        seed=args.seed,
+        configs=dataset_configs,
+    )
     
     print(f"Streaming {streamer.n_limit} of {streamer.total_available:,} available examples "
           f"from: {', '.join(active_datasets)}")

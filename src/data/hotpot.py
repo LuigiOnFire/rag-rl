@@ -84,6 +84,7 @@ class HotpotQAStreamer(BaseStreamer):
             "id": row["id"],
             "question": row["question"],
             "answer": row["answer"],
+            "answers": [row["answer"]],
             "gold_titles": [], # Store titles of supporting facts for Hindsight eval
             "corpus": []       # The text for the Retriever (Empty if fullwiki!)
         }

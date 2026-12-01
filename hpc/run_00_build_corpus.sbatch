@@ -6,14 +6,24 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=128G
 #SBATCH --time=04:00:00
-#SBATCH --output=logs/00_build_corpus_%j.out 
+#SBATCH --output=logs/%j_00_build_corpus.out
 
-export $(grep -v '^#' ~/.env | xargs)
+set -euo pipefail
+mkdir -p logs
+
+if [ -f ~/.env ]; then
+    set -a
+    source ~/.env
+    set +a
+fi
+
+export HF_HOME="/scratch.hpc/$USER/.cache/huggingface"
+export APPTAINERENV_HF_HOME="$HF_HOME"
 
 CORPUS_TYPE="fullwiki"
-if [[ "$1" == "squad" ]]; then
+if [[ "${1:-}" == "squad" ]] || [[ "${1:-}" == "squad_wiki" ]] || [[ "${1:-}" == "dpr_wiki" ]]; then
     CORPUS_TYPE="squad_wiki"
-elif [[ "$1" == "hotpot" ]]; then
+elif [[ "${1:-}" == "hotpot" ]] || [[ "${1:-}" == "fullwiki" ]]; then
     CORPUS_TYPE="fullwiki"
 fi
 
@@ -29,7 +39,7 @@ if [[ -f "$OUT_CORPUS" ]]; then
 fi
 
 apptainer exec \
-        --bind /scratch.hpc/$USER:/scratch.hpc/$USER \
-        --env-file ~/.env \
-        pytorch_2.4.0-cuda12.1-cudnn9-devel.sif \
-        bash -lc "echo \"Running CPU-based corpus fetcher for $CORPUS_TYPE...\"; .venv/bin/python -u scripts/00_build_corpus.py --corpus-type $CORPUS_TYPE; echo \"Corpus successfully downloaded and prepared!\""
+    --bind "/scratch.hpc/$USER:/scratch.hpc/$USER" \
+    --env-file ~/.env \
+    pytorch_2.4.0-cuda12.1-cudnn9-devel.sif \
+    bash -lc "echo \"Running CPU-based corpus fetcher for $CORPUS_TYPE...\"; .venv/bin/python -u scripts/00_build_corpus.py --corpus-type $CORPUS_TYPE; echo \"Corpus successfully downloaded and prepared!\""

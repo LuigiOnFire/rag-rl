@@ -5,30 +5,26 @@ metric:
   name: eval/accuracy
   goal: maximize
 parameters:
-  # Don't touch these
+  # Stabilized trust-region controls (Stage 1 / v12+)
   clip_eps:
-    value: 0.2
+    value: 0.1
   adam_beta1:
     value: 0.9
-  # joule_penalty_scale:
-  #   distribution: uniform
-  #   min: 0.0
-  #   max: 0.06
-  # max_joule_penalty:
-  #   distribution: uniform
-  #   min: 0.0
-  #   max: 0.3
+  gradient_accum:
+    value: 8
+  seed:
+    value: 42
 
   # Tune these
   learning_rate:
     distribution: log_uniform_values
     min: 5e-7
-    max: 1e-5
+    max: 5e-6
   kl_coef:
     distribution: uniform
-    min: 0.008
-    max: 0.02
-  
+    min: 0.0005
+    max: 0.005
+
 command:
   - ${env}
   - .venv/bin/python

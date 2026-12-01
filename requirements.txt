@@ -18,3 +18,4 @@ tensorboard
 faiss-cpu
 sentencepiece
 pyserini
+pyyaml

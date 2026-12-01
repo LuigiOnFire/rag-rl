@@ -1,32 +1,33 @@
-import os
-import sys
+import argparse
+import dataclasses
 import glob
-import time
-import random
 import logging
+import os
+import random
+import sys
+import time
 from typing import Any, Dict, List, Union
 
 import torch
-from datasets import Dataset
+from peft import LoraConfig
 from transformers import (
-    AutoTokenizer,
     AutoModelForCausalLM,
-    DataCollatorForLanguageModeling
+    AutoTokenizer,
+    DataCollatorForLanguageModeling,
 )
-from peft import LoraConfig, get_peft_model
-from trl.trainer.sft_trainer import SFTTrainer
 from trl.trainer.sft_config import SFTConfig
+from trl.trainer.sft_trainer import SFTTrainer
 
 sys.path.append(os.getcwd())
-from src.train.dataset import load_and_clean_dataset
 from src.agent import actions
+from src.train.dataset import load_and_clean_dataset
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 # --- CONFIG ---
-RAW_MODEL = os.getenv("SLM_MODEL", "qwen2.5:3b")
-BASE_MODEL = "Qwen/Qwen2.5-3B-Instruct" if RAW_MODEL in ("qwen2.5:3b", "qwen2.5") else RAW_MODEL
+# Director backbone is explicitly decoupled from Ollama's SLM_MODEL worker env var.
+BASE_MODEL = os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct")
 RUN_LOGS_DIR = "data/trajectories"
 OUTPUT_DIR = "models/green-rag-sft-v1"
 
@@ -41,13 +42,26 @@ DATASET_SEED = 42
 
 class CompletionOnlyCollator(DataCollatorForLanguageModeling):
     """
-    Robust completion-only collator that searches for either 'Action:' or ' Action:'
-    and masks prompt tokens with -100.
+    Robust completion-only collator that searches for the final 'Action:' template
+    and masks all preceding prompt tokens with -100.
+
+    Truncation guard: if a prompt exceeded max_length and truncated off the final
+    ` Action: <id>` completion, the reverse scan could otherwise land on an earlier
+    `Action:` inside the prompt's History block. If more than `max_completion_tokens`
+    non-pad tokens follow `found_idx`, we mask the entire example to -100 instead of
+    computing loss over prompt text.
     """
-    def __init__(self, tokenizer: Any, response_template: str = "Action:"):
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        response_template: str = "Action:",
+        max_completion_tokens: int = 4,
+    ):
         super().__init__(tokenizer=tokenizer, mlm=False)
         self.response_template = response_template
-        # Cache token IDs for variations with and without leading space
+        self.max_completion_tokens = max_completion_tokens
+        # Cache token IDs for variations with and without leading space/newline
         self.target_token_variants = [
             self.tokenizer.encode(response_template, add_special_tokens=False),
             self.tokenizer.encode(" " + response_template, add_special_tokens=False),
@@ -63,11 +77,9 @@ class CompletionOnlyCollator(DataCollatorForLanguageModeling):
         ]
         batch = super().torch_call(clean_examples)
         labels = batch["labels"].clone()
+        pad_id = getattr(self.tokenizer, "pad_token_id", None)
 
         for i in range(len(examples)):
-            # Find the LAST occurrence of the response template across all variants.
-            # Scanning left-to-right and stopping at the first match would hit earlier
-            # "Action:" entries inside the prompt's History block instead of the target completion.
             found_idx = -1
             seq_len = len(labels[i])
 
@@ -84,30 +96,107 @@ class CompletionOnlyCollator(DataCollatorForLanguageModeling):
                             found_idx = candidate_end
                         break
 
-            if found_idx != -1:
-                labels[i][:found_idx] = -100
-            else:
+            if found_idx == -1:
                 logger.warning("Response template not found in sample. Masking entire sample.")
                 labels[i][:] = -100
+                continue
+
+            # Count non-pad / non-masked tokens after the matched template
+            tail = labels[i][found_idx:]
+            tail_list = tail.tolist() if hasattr(tail, "tolist") else list(tail.data)
+            non_pad_tail = [
+                tok for tok in tail_list if tok != -100 and (pad_id is None or tok != pad_id)
+            ]
+
+            if len(non_pad_tail) == 0 or len(non_pad_tail) > self.max_completion_tokens:
+                logger.warning(
+                    "Truncated or misaligned sample detected (%d tokens after last '%s'); masking entire sample.",
+                    len(non_pad_tail),
+                    self.response_template,
+                )
+                labels[i][:] = -100
+            else:
+                labels[i][:found_idx] = -100
 
         batch["labels"] = labels
         return batch
 
 
+def _build_sft_config(args: argparse.Namespace) -> SFTConfig:
+    """Build SFTConfig compatibly across transformers 4.x and 5.x / trl versions."""
+    field_names = (
+        {f.name for f in dataclasses.fields(SFTConfig)}
+        if dataclasses.is_dataclass(SFTConfig)
+        else set()
+    )
+    kwargs: Dict[str, Any] = {
+        "output_dir": args.output_dir,
+        "dataset_text_field": "text",
+        "per_device_train_batch_size": args.batch_size,
+        "gradient_accumulation_steps": args.grad_accum,
+        "learning_rate": args.learning_rate,
+        "logging_steps": 10,
+        "num_train_epochs": args.epochs,
+        "lr_scheduler_type": "cosine",
+        "optim": "adamw_torch",
+        "save_strategy": "steps",
+        "save_steps": 50,
+        "save_total_limit": 3,
+        "bf16": True,
+        "report_to": "none",
+    }
+    if "max_length" in field_names:
+        kwargs["max_length"] = args.max_length
+    elif "max_seq_length" in field_names:
+        kwargs["max_seq_length"] = args.max_length
+
+    # transformers>=5 removed warmup_ratio in favor of float warmup_steps; 4.x expects warmup_ratio
+    if "warmup_ratio" in field_names:
+        kwargs["warmup_ratio"] = 0.05
+    else:
+        kwargs["warmup_steps"] = 0.05
+
+    return SFTConfig(**kwargs)
+
+
 def main():
-    logger.info("Loading Tokenizer for %s...", BASE_MODEL)
-    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, use_fast=True)
+    parser = argparse.ArgumentParser(description="Train SFT warm-start Director policy.")
+    parser.add_argument("--base-model", default=BASE_MODEL, help="HF model ID for the Director.")
+    parser.add_argument("--trajectories-dir", default=RUN_LOGS_DIR, help="Directory holding run_*/gold_trajectories.jsonl.")
+    parser.add_argument("--trajectory-files", nargs="*", default=None, help="Explicit list of gold_trajectories.jsonl files.")
+    parser.add_argument(
+        "--latest-run-only",
+        action="store_true",
+        help="Train only on the most recent run_*/gold_trajectories.jsonl (prevents mixing legacy runs).",
+    )
+    parser.add_argument("--output-dir", default=OUTPUT_DIR, help="Output directory for SFT LoRA adapter.")
+    parser.add_argument("--max-length", type=int, default=4096, help="Max token sequence length (default: 4096).")
+    parser.add_argument("--epochs", type=int, default=3, help="Number of SFT epochs (default: 3).")
+    parser.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (default: 4).")
+    parser.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (default: 4).")
+    parser.add_argument("--learning-rate", type=float, default=2e-4, help="SFT learning rate (default: 2e-4).")
+    parser.add_argument("--seed", type=int, default=DATASET_SEED, help="Dataset oversampling seed (default: 42).")
+    args = parser.parse_args()
+
+    logger.info("Loading Tokenizer for %s...", args.base_model)
+    tokenizer = AutoTokenizer.from_pretrained(args.base_model, use_fast=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
     # 1. Discover Trajectory Files
-    jsonl_files = glob.glob(f"{RUN_LOGS_DIR}/**/gold_trajectories.jsonl", recursive=True)
+    if args.trajectory_files:
+        jsonl_files = list(args.trajectory_files)
+    else:
+        jsonl_files = sorted(glob.glob(f"{args.trajectories_dir}/**/gold_trajectories.jsonl", recursive=True))
+        if args.latest_run_only and jsonl_files:
+            jsonl_files = [max(jsonl_files, key=os.path.getmtime)]
+
     if not jsonl_files:
-        logger.error("No training data found in %s/**/gold_trajectories.jsonl", RUN_LOGS_DIR)
+        logger.error("No training data found in %s/**/gold_trajectories.jsonl", args.trajectories_dir)
         return
 
-    logger.info("Found %d trajectory files.", len(jsonl_files))
+    logger.info("Using %d trajectory file(s): %s", len(jsonl_files), jsonl_files)
     run_id = time.strftime("%Y%m%d_%H%M%S")
     run_dir = f"data/sft_runs/run_{run_id}"
     os.makedirs(run_dir, exist_ok=True)
@@ -117,7 +206,7 @@ def main():
         "complex_action_ids": COMPLEX_ACTION_IDS,
         "complex_multiplier": COMPLEX_ACTION_MULTIPLIER,
     }
-    rng = random.Random(DATASET_SEED)
+    rng = random.Random(args.seed)
     dataset = load_and_clean_dataset(jsonl_files, tokenizer, oversample_config, rng)
     if len(dataset) == 0:
         logger.error("Loaded dataset is empty. Halting.")
@@ -131,7 +220,7 @@ def main():
     # 3. Model Loading (Native BF16 on L40S)
     logger.info("Loading base model in native bfloat16...")
     model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL,
+        args.base_model,
         torch_dtype=torch.bfloat16,
         device_map="auto",
         use_cache=False,
@@ -144,29 +233,11 @@ def main():
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
 
     # 5. Training Arguments
-    training_args = SFTConfig(
-        output_dir=OUTPUT_DIR,
-        dataset_text_field="text",
-        max_length=2048,
-        per_device_train_batch_size=4,
-        gradient_accumulation_steps=4,
-        learning_rate=2e-4,
-        logging_steps=10,
-        num_train_epochs=3,          # Calibrated 3-epoch pass
-        warmup_steps=0.05,           # Reaches peak LR quickly (float ratio supported in transformers>=5)
-        lr_scheduler_type="cosine",
-        optim="adamw_torch",         # Standard PyTorch AdamW for native BF16
-        save_strategy="steps",
-        save_steps=50,               # Never lose progress on interruption
-        save_total_limit=3,
-        bf16=True,
-        report_to="none",
-    )
-
+    training_args = _build_sft_config(args)
     collator = CompletionOnlyCollator(tokenizer=tokenizer, response_template="Action:")
 
     trainer = SFTTrainer(
@@ -180,9 +251,9 @@ def main():
     logger.info("Starting SFT training pass...")
     trainer.train()
 
-    logger.info("Saving final adapter model to %s...", OUTPUT_DIR)
-    trainer.save_model(OUTPUT_DIR)
-    tokenizer.save_pretrained(OUTPUT_DIR)
+    logger.info("Saving final adapter model to %s...", args.output_dir)
+    trainer.save_model(args.output_dir)
+    tokenizer.save_pretrained(args.output_dir)
     logger.info("SFT stage complete and saved successfully.")
 
 

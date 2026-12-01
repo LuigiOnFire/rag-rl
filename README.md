@@ -1,17 +1,17 @@
-# GreenRAG / CostAware-RAG
+# Thrifty RAG (formerly GreenRAG / CostAware-RAG)
 
-**Goal:** Train an energy-aware Retrieval-Augmented Generation (RAG) routing agent using Supervised Fine-Tuning (SFT) and Group Relative Policy Optimization (GRPO) to maximize answer accuracy while minimizing energy consumption (Joules).
+**Goal:** Train an energy-aware Retrieval-Augmented Generation (RAG) routing agent (**Director**) using Supervised Fine-Tuning (SFT) and Bellman Causal Dr. GRPO to maximize answer accuracy while minimizing physical hardware energy consumption (Joules).
 
-The agent acts as a discrete policy router over an environment composed of Small Language Model (SLM) workers, Large Language Model (LLM) workers, sparse BM25 retrieval (Pyserini/Lucene), and dense vector retrieval (FAISS HNSW/IVF/Flat with `BAAI/bge-base-en-v1.5`).
+The Director acts as a discrete policy router over an environment composed of Small Language Model (SLM) workers, Large Language Model (LLM) workers, sparse BM25 retrieval (Pyserini/Lucene), and dense vector retrieval (FAISS HNSW with `BAAI/bge-base-en-v1.5`). See [RESEARCH_PLAN.md](RESEARCH_PLAN.md) for the full experimental design.
 
 ## Architecture & Model Stack
 
-- **Policy Router (Director):** `Qwen/Qwen2.5-3B-Instruct` with LoRA adapters trained via SFT and GRPO (overridable via `SLM_MODEL`).
-- **Worker S (Small):** Served via Ollama (`SLM_MODEL`, default `hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest` or `qwen2.5:3b`). Used for cheap generation, keyword query formulation, and tactical reasoning.
-- **Worker L (Large):** Served via Ollama (`LLM_MODEL`, default `llama3:8b` or a 32B-class model). Used for heavy generation, dense query formulation, strategic reasoning, and multi-hop decomposition.
+- **Policy Router (Director):** `Qwen/Qwen2.5-3B-Instruct` with LoRA adapters trained via SFT and GRPO (configured via `DIRECTOR_MODEL`, kept separate from Ollama worker variables).
+- **Worker S (Small):** Served via Ollama (`SLM_MODEL`, default `hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest`). Used for cheap generation, keyword query formulation, and tactical reasoning.
+- **Worker L (Large):** Served via Ollama (`LLM_MODEL`, default `llama3:8b`). Used for heavy generation, dense query formulation, strategic reasoning, and multi-hop decomposition.
 - **Retriever:**
   - **Sparse:** Pyserini `LuceneSearcher` (`fullwiki_index` for HotpotQA; prebuilt `wikipedia-dpr` for SQuAD/NQ) and `BM25Okapi` for distractor-mode ephemeral retrieval.
-  - **Dense:** `BAAI/bge-base-en-v1.5` + FAISS (`hnsw`, `ivf`, or `flat`).
+  - **Dense:** `BAAI/bge-base-en-v1.5` + local FAISS **HNSW** (`hnsw`, with `ivf`/`flat` also supported).
 
 ## Atomic Action Space (0–8)
 
@@ -22,12 +22,12 @@ Defined in [src/agent/actions.py](src/agent/actions.py):
 | **0** | `GEN_SLM` | Answer main query or active subquery (cheap) | SLM |
 | **1** | `GEN_LLM` | Answer main query or active subquery (heavy) | LLM |
 | **2** | `RET_KEY` | Keyword search (BM25) | SLM query + Lucene / BM25 |
-| **3** | `RET_VEC` | Vector search (dense embeddings) | LLM query + FAISS |
+| **3** | `RET_VEC` | Vector search (dense embeddings) | LLM query + FAISS HNSW |
 | **4** | `RSN_SLM` | Short-term tactical reasoning pass | SLM |
 | **5** | `RSN_LLM` | Long-term strategic reasoning pass | LLM |
 | **6** | `DEC_LLM` | Decompose query into independent sub-tasks | LLM |
 | **7** | `DEC_RSN` | Deep reasoning trace + decomposition | LLM |
-| **8** | `FAIL` | Abort / declare failure | N/A |
+| **8** | `FAIL` | Abort / declare unsolvable | N/A |
 
 ## Prerequisites & Setup
 
@@ -42,16 +42,17 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-5. **Environment variables** (e.g. in `~/.env` or exported in your shell):
+5. **Environment variables** (in `~/.env` or exported in your shell):
 
 ```dotenv
+DIRECTOR_MODEL=Qwen/Qwen2.5-3B-Instruct
 LLM_MODEL=llama3:8b
-SLM_MODEL=qwen2.5:3b
+SLM_MODEL=hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest
 HF_TOKEN=<your_huggingface_token>
 WANDB_API_KEY=<optional_wandb_key>
 ```
 
-Pull your configured Ollama models while `ollama serve` is running:
+Pull your configured Ollama worker models while `ollama serve` is running:
 
 ```bash
 ollama pull "$LLM_MODEL"
@@ -62,15 +63,14 @@ ollama pull "$SLM_MODEL"
 
 All commands assume the repository root as the working directory.
 
-### 00. Build Retrieval Corpus
+### 00. Build Retrieval Corpora
 
 ```bash
 python scripts/00_build_corpus.py --corpus-type fullwiki
-# Optional: for SQuAD / Natural Questions evaluation
 python scripts/00_build_corpus.py --corpus-type squad_wiki
 ```
 
-Outputs `data/meta/{corpus_type}_corpus.pkl`.
+Outputs `data/meta/fullwiki_corpus.pkl` and `data/meta/squad_wiki_corpus.pkl`.
 
 ### 01a. Build Sparse Index (Lucene)
 
@@ -80,28 +80,27 @@ python scripts/01a_build_sparse_index.py --corpus-type fullwiki
 
 Outputs `data/indices/fullwiki_index/`. (SQuAD/NQ use Pyserini's prebuilt `wikipedia-dpr` sparse index.)
 
-### 01b. Build Dense Index (FAISS)
+### 01b. Build Dense Indices (FAISS HNSW)
 
 ```bash
 python scripts/01b_build_dense_index.py --corpus-type fullwiki --index-type hnsw
-# Optional: for SQuAD / NQ
 python scripts/01b_build_dense_index.py --corpus-type squad_wiki --index-type hnsw
 ```
 
 Outputs `data/meta/retriever_dense_{corpus_type}_hnsw.faiss`.
 
-### 01c. Calibrate Action Energy Costs (Optional)
+### 01c. Calibrate Action Energy Costs (CodeCarbon)
 
 ```bash
-python scripts/01c_calibrate.py
+python scripts/01c_calibrate.py --datasets hotpot squad nq --iterations 10 --warmup 2 --index-type hnsw
 ```
 
-Measures per-action energy via CodeCarbon and saves `data/meta/cost_table.json`. Offline Table III costs in `src/env/cost_table.py` are used by default during GRPO training and as a fallback.
+Profiles per-action, per-dataset energy (Joules), latency (s), and effective power (W) over live Lucene + FAISS HNSW + Ollama workers, writes `data/meta/cost_table.json` (automatically loaded by `src/env/cost_table.py`), and prints suggested `--joule_lambda` sweep bounds.
 
 ### 02. Generate Oracle SFT Trajectories
 
 ```bash
-python scripts/02_generate.py
+python scripts/02_generate.py --limit 500 --seed 42
 ```
 
 Runs `WaterfallOracle` over HotpotQA distractor examples and writes golden trajectories to `data/trajectories/run_<timestamp>/gold_trajectories.jsonl`.
@@ -109,10 +108,10 @@ Runs `WaterfallOracle` over HotpotQA distractor examples and writes golden traje
 ### 03. Train SFT Warm-Start Policy
 
 ```bash
-python scripts/03_train_sft.py
+python scripts/03_train_sft.py --latest-run-only
 ```
 
-Fine-tunes LoRA adapters on `Qwen/Qwen2.5-3B-Instruct` with completion-only loss masking on the final `Action:` decision token and saves to `models/green-rag-sft-v1`.
+Fine-tunes LoRA adapters on `DIRECTOR_MODEL` (`Qwen/Qwen2.5-3B-Instruct`) with truncation-guarded completion-only loss masking on the final `Action:` decision token and saves to `models/green-rag-sft-v1`.
 
 ### 04. Smoke-Test the SFT Loop
 
@@ -120,23 +119,28 @@ Fine-tunes LoRA adapters on `Qwen/Qwen2.5-3B-Instruct` with completion-only loss
 python scripts/04_test_loop.py
 ```
 
-Runs greedy multi-step episodes on HotpotQA and writes traces to `data/post_sft_tests/`.
+Runs greedy multi-step episodes on HotpotQA validation (`fullwiki`) and writes traces to `data/post_sft_tests/`.
 
-### 05. Train GRPO Policy (Bellman Causal Return-to-Go)
+### 05. Train GRPO Policy (Bellman Causal Dr. GRPO)
 
 ```bash
 python scripts/05_train_grpo.py \
-  --run_name greenrag-grpo-v12 \
-  --output_dir models/greenrag-grpo-v12 \
+  --run_name thrifty-rag-grpo-clean \
+  --output_dir models/thrifty-rag-grpo-clean \
   --datasets hotpot,squad,nq \
   --joule_lambda 2.0e-5 \
   --learning_rate 1.0e-6 \
   --kl_coef 0.0015 \
   --gradient_accum 8 \
-  --no-force-trajectory
+  --total_steps 1000 \
+  --save_steps 500,750,1000 \
+  --seed 42
 ```
 
-Pass `--no_wandb` for offline local runs. For W&B hyperparameter sweeps, see `grpo_sweep.yaml` and `hpc/init_grpo_sweep.sh`.
+- Clean baseline defaults: organic 4-rollout sampling (no forced decomposition), unmasked 9-action space, warmup + cosine LR decay, and automatic per-dataset corpus routing (`hotpot -> fullwiki`, `squad/nq -> squad_wiki`).
+- Contingency flags (`RESEARCH_PLAN.md` Section 3): `--use-action-mask`, `--force-trajectory`.
+- Ablation flags (`RESEARCH_PLAN.md` Section 2): `--uniform-returns`, `--no-kl-decoupling`.
+- Direct GRPO without SFT warm-start: `scripts/05b_train_grpo_zero.py` / `scripts/run_grpo_from_base.sh`.
 
 ### 06. Evaluate Checkpoints & Baselines
 
@@ -145,16 +149,15 @@ python scripts/06_eval_checkpoints.py \
   --datasets hotpot squad nq \
   --num_samples 200 \
   --seed 42 \
-  --offline-energy \
-  --output_json results/eval_summary.json \
-  --checkpoints models/greenrag-grpo-v12/step_500
+  --output_json results/eval_thrifty_rag.json \
+  --checkpoints models/thrifty-rag-grpo-clean/step_500 models/thrifty-rag-grpo-clean/step_1000
 ```
 
-Omit `--checkpoints` (or pass `--skip_sft` / `--skip_baselines`) to evaluate only baselines or SFT.
+Profiles all static pipelines (`Direct SLM`, `Direct LLM`, `[2->0]`, `[2->1]`, `[3->1]`, `IRCoT [2->4->3->1]`, `Fixed Decompose`), `Heuristic Cascade`, post-hoc `Offline Optimal (Waterfall Oracle)`, SFT, and GRPO checkpoints with live CodeCarbon telemetry (preceded by an automatic cold-start warm-up pass). Use `--offset 200 --num_samples 500` for disjoint held-out test reporting, or `--offline-energy` for fast dry runs.
 
 ### HPC (Slurm + Apptainer)
 
-Slurm wrappers matching the numbered pipeline live in `hpc/` (`hpc/run_all.sh` chains `00` through `05`, and `hpc/run_06_eval_checkpoints.sbatch` runs checkpoint evaluation). Update the container image, partition, and cache paths in `hpc/*.sbatch` for your cluster.
+Slurm wrappers matching the numbered pipeline live in `hpc/` (`hpc/run_all.sh` chains `00` through `06` across both `fullwiki` and `squad_wiki` with HNSW indices). Run `bash scripts/init_workplace.sh` once to scaffold `~/.env`, pull Ollama, and submit `hpc/setup_env.sbatch`.
 
 ## Repository Structure
 
@@ -162,13 +165,14 @@ Slurm wrappers matching the numbered pipeline live in `hpc/` (`hpc/run_all.sh` c
 ├── src/
 │   ├── agent/          # Action IDs (0-8), state prompt formatting, Ollama workers
 │   ├── data/           # Dataset streamers (HotpotQA, SQuAD, NQ, MuSiQue, 2Wiki) & MixedStreamer
-│   ├── env/            # GreenState, GreenEngine, GlobalRetriever/EphemeralRetriever, offline cost table
-│   ├── oracle/         # SoftJudge, EnergyCalibrator, OracleSearch & WaterfallOracle
+│   ├── env/            # GreenState, GreenEngine/MultiCorpusEngine, retrievers, calibrated cost table
+│   ├── oracle/         # SoftJudge (multi-ref), EnergyCalibrator (HNSW+CodeCarbon), WaterfallOracle
 │   └── train/          # SFT trajectory dataset loader
 ├── scripts/            # Numbered end-to-end pipeline (00_build_corpus .. 06_eval_checkpoints)
 ├── hpc/                # Slurm + Apptainer job scripts
 ├── tests/              # Unit tests for core pipeline components
 ├── grpo_sweep.yaml     # W&B sweep configuration for 05_train_grpo.py
+├── RESEARCH_PLAN.md    # Thrifty RAG research plan & experimental protocol
 ├── requirements.txt    # Python dependencies
 └── README.md
 ```

@@ -64,14 +64,16 @@ class NQStreamer(BaseStreamer):
         """
         # nq_open provides: 'question' (str) and 'answer' (list of acceptable strings)
         answers = row.get("answer", [])
-        
+        unique_answers = list(dict.fromkeys(a for a in answers if isinstance(a, str) and a.strip()))
+
         processed = {
             # nq_open does not have explicit IDs like SQuAD, so we generate a deterministic fallback
             # This is crucial for your .jsonl checkpointing system!
             "id": f"nq_{self.split}_{index}",
             "question": row.get("question", ""),
-            # NQ often provides multiple acceptable answers; we take the primary one
-            "answer": answers[0] if answers else "", 
+            # Preserve all acceptable reference answers for standard EM/F1/Judge evaluation
+            "answer": unique_answers[0] if unique_answers else "",
+            "answers": unique_answers if unique_answers else [""],
             "gold_titles": [],
             "corpus": []  # Like SQuAD, nq_open relies on external retrieval
         }
