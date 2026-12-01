@@ -4,13 +4,13 @@ import numpy as np
 import json
 import logging
 import re
+import torch
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
-from typing import List, Dict, Any
-import sys
+from typing import List, Dict, Any, Optional, Tuple
 from threading import RLock
 
-os.environ["OPENAI_API_KEY"] = "sk-not-needed"
+os.environ.setdefault("OPENAI_API_KEY", "sk-not-needed")
 
 
 try:
@@ -81,7 +81,7 @@ class GlobalRetriever:
         ef_search: int = 64,
         nprobe: int = 64
     ):
-        key = (corpus_type, use_dense, index_type)
+        key = (corpus_type, use_dense, index_type, ef_search, nprobe)
         with cls._instances_lock:
             if key not in cls._instances:
                 cls._instances[key] = cls(
@@ -92,6 +92,32 @@ class GlobalRetriever:
                     nprobe=nprobe
                 )
             return cls._instances[key]
+
+    @staticmethod
+    def _resolve_dense_paths(corpus_type: str, index_type: str) -> Tuple[str, str]:
+        """Resolve dense FAISS index and corpus pickle paths with squad_wiki/dpr_wiki alias fallback."""
+        if corpus_type == "dpr_wiki":
+            corpus_candidates = ["dpr_wiki", "squad_wiki"]
+        elif corpus_type == "squad_wiki":
+            corpus_candidates = ["squad_wiki", "dpr_wiki"]
+        else:
+            corpus_candidates = [corpus_type]
+
+        dense_candidates = [
+            f"data/meta/retriever_dense_{name}_{index_type}.faiss" for name in corpus_candidates
+        ] + [
+            f"data/meta/retriever_dense_{name}.faiss" for name in corpus_candidates
+        ]
+        dense_path = next((p for p in dense_candidates if os.path.exists(p)), dense_candidates[0])
+        if dense_path != dense_candidates[0] and os.path.exists(dense_path):
+            logging.warning(f"{dense_candidates[0]} not found. Falling back to {dense_path}")
+
+        text_candidates = [f"data/meta/{name}_corpus.pkl" for name in corpus_candidates]
+        text_path = next((p for p in text_candidates if os.path.exists(p)), text_candidates[0])
+        if text_path != text_candidates[0] and os.path.exists(text_path):
+            logging.warning(f"{text_candidates[0]} not found. Falling back to {text_path}")
+
+        return dense_path, text_path
 
     def __init__(
         self, 
@@ -106,10 +132,17 @@ class GlobalRetriever:
         self._search_lock = RLock()
         
         # --- 1. PYSERINI SPARSE INITIALIZATION ---
+        if LuceneSearcher is None:
+            raise ImportError("Pyserini is not installed. Run `pip install pyserini` and ensure Java is configured.")
+
         if corpus_type in ["dpr_wiki", "squad_wiki"]:
             self.bm25_searcher = LuceneSearcher.from_prebuilt_index('wikipedia-dpr')
         elif corpus_type == "fullwiki":
             self.bm25_searcher = LuceneSearcher("data/indices/fullwiki_index")
+        else:
+            raise ValueError(
+                f"Unknown corpus_type: {corpus_type!r}. Expected 'fullwiki', 'dpr_wiki', or 'squad_wiki'."
+            )
 
         # --- 2. DENSE INITIALIZATION ---
         self.use_dense = use_dense
@@ -118,19 +151,7 @@ class GlobalRetriever:
         self.documents = None
 
         if self.use_dense:
-            # Check for topology-specific index first, then fall back to flat
-            candidate_path = f"data/meta/retriever_dense_{corpus_type}_{index_type}.faiss"
-            flat_fallback = f"data/meta/retriever_dense_{corpus_type}.faiss"
-            
-            if os.path.exists(candidate_path):
-                dense_path = candidate_path
-            elif os.path.exists(flat_fallback):
-                logging.warning(f"{candidate_path} not found. Falling back to {flat_fallback}")
-                dense_path = flat_fallback
-            else:
-                dense_path = candidate_path
-
-            text_path = f"data/meta/{corpus_type}_corpus.pkl"
+            dense_path, text_path = self._resolve_dense_paths(corpus_type, index_type)
 
             if os.path.exists(dense_path) and os.path.exists(text_path):
                 import faiss
@@ -145,10 +166,13 @@ class GlobalRetriever:
                 
                 with open(text_path, "rb") as f:
                     self.documents = pickle.load(f)
-                self.encoder_model = SentenceTransformer('BAAI/bge-base-en-v1.5', device='cuda')
+                encoder_device = "cuda" if torch.cuda.is_available() else "cpu"
+                self.encoder_model = SentenceTransformer('BAAI/bge-base-en-v1.5', device=encoder_device)
             else:
-                logging.warning(f"Dense index ({dense_path}) or text file ({text_path}) missing. Dense search disabled.")
-                sys.exit(1)
+                raise FileNotFoundError(
+                    f"Dense index ({dense_path}) or corpus file ({text_path}) missing. "
+                    f"Build them first or initialize GlobalRetriever with use_dense=False."
+                )
                 
     def _extract_title(self, text: str, existing_title: str = None) -> tuple[str, str]:
         """

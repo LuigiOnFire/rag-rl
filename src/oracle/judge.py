@@ -46,12 +46,17 @@ def similarity_score(a, b):
 class SoftJudge:
     def __init__(self):
         self.refusal_phrases = [
-            "i don't know", "no question provided", "cannot answer", 
-            "context is empty", "provide more information", "unsure", 
-            "none", "null", "no answer", "not specified", "cannot determine", 
-            "information is not available", "does not mention", 
-            "i cannot conclude", "no information found"
+            normalize_answer(p) for p in [
+                "i don't know", "no question provided", "cannot answer", 
+                "context is empty", "provide more information", "unsure", 
+                "no answer", "not specified", "cannot determine", 
+                "information is not available", "does not mention", 
+                "i cannot conclude", "no information found",
+                "no relevant information found"
+            ]
         ]
+        # Short refusal words matched only on whole-word boundaries (not substrings like "anemone" or "annulled")
+        self.exact_refusal_words = {"none", "null"}
 
     def judge(self, prediction: str, ground_truth: str, question: str) -> tuple[bool, str]:
         norm_pred = normalize_answer(prediction)
@@ -62,7 +67,13 @@ class SoftJudge:
         logger.info(f"JUDGE: GT='{norm_gt}' | PRED='{norm_pred}'")
 
         # --- REJECT REFUSALS ---
-        if not norm_pred or any(phrase in norm_pred for phrase in self.refusal_phrases):
+        pred_words = set(norm_pred.split())
+        if (
+            not norm_pred
+            or any(phrase in norm_pred for phrase in self.refusal_phrases)
+            or (norm_pred in self.exact_refusal_words)
+            or (pred_words and pred_words.issubset(self.exact_refusal_words))
+        ):
             logger.warning("JUDGE: Detected Refusal/Empty Answer -> FAIL")
             return False, "Refusal"
         

@@ -3,6 +3,8 @@ sentence-transformers
 rank_bm25
 numpy
 torch
+transformers
+requests
 ollama
 scikit-learn
 tqdm
@@ -15,4 +17,3 @@ wandb
 faiss-cpu
 sentencepiece
 pyserini
-openai

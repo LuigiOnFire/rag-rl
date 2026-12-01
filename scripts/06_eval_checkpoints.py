@@ -139,7 +139,7 @@ def get_action_token_tensor(tokenizer, device) -> torch.Tensor:
 def get_valid_action_mask(state: GreenState, device: torch.device) -> torch.Tensor:
     mask = torch.zeros(9, dtype=torch.bool, device=device)
     history = state.get("history", [])
-    subqueries = state.get("sub_queries", state.get("subqueries", []))
+    subqueries = state.get("subqueries", [])
     active_sq = get_active_subquery(state)
 
     if not history:
@@ -603,7 +603,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip_sft", action="store_true", help="Skip evaluating SFT step_0 baseline")
     parser.add_argument("--skip_baselines", action="store_true", help="Skip static [2->1], [3->1], and Decompose baselines")
-    parser.add_argument("--checkpoints", nargs="+", required=True, help="List of checkpoint paths")
+    parser.add_argument("--checkpoints", nargs="*", default=[], help="Optional list of GRPO checkpoint paths")
     parser.add_argument("--output_json", type=str, default="results/eval_v9_full.json")
     parser.add_argument(
         "--datasets",
@@ -656,7 +656,7 @@ def main():
 
         # Clear cached retriever instances when switching corpora to save RAM/VRAM
         GlobalRetriever._instances.clear()
-        corpus_type = "fullwiki" if ds == "hotpot" else "dpr_wiki"
+        corpus_type = "fullwiki" if ds == "hotpot" else "squad_wiki"
         dataset_config = (
             {"setting": "fullwiki", "split": "validation"}
             if ds == "hotpot"
@@ -682,107 +682,110 @@ def main():
         retriever = GlobalRetriever.get_instance(corpus_type=corpus_type, index_type="hnsw")
         engine = GreenEngine(retriever=retriever, offline_energy=args.offline_energy)
 
-        ref_2_1_records: Optional[List[Dict[str, Any]]] = None
+        try:
+            ref_2_1_records: Optional[List[Dict[str, Any]]] = None
 
-        # 1. Deterministic Baselines (Run Fixed [2->1] first so it serves as the Rescue Reference)
-        if not args.skip_baselines:
-            logger.info("=== [%s] Evaluating Fixed [2 -> 1] (Lexical -> LLM) ===", ds)
-            res_2_1, rec_2_1 = evaluate_policy(
-                dataset=ds,
-                label="Fixed [2 -> 1] (Key->LLM)",
-                engine=engine,
-                eval_samples=eval_samples,
-                device=device,
-                fixed_policy_type="fixed_2_1",
-            )
-            ref_2_1_records = rec_2_1
-            all_summaries.append(res_2_1)
-            all_per_query[f"{ds}::Fixed [2 -> 1] (Key->LLM)"] = rec_2_1
-            save_incremental_json(all_summaries, all_per_query, args.output_json)
+            # 1. Deterministic Baselines (Run Fixed [2->1] first so it serves as the Rescue Reference)
+            if not args.skip_baselines:
+                logger.info("=== [%s] Evaluating Fixed [2 -> 1] (Lexical -> LLM) ===", ds)
+                res_2_1, rec_2_1 = evaluate_policy(
+                    dataset=ds,
+                    label="Fixed [2 -> 1] (Key->LLM)",
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    fixed_policy_type="fixed_2_1",
+                )
+                ref_2_1_records = rec_2_1
+                all_summaries.append(res_2_1)
+                all_per_query[f"{ds}::Fixed [2 -> 1] (Key->LLM)"] = rec_2_1
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
 
-            logger.info("=== [%s] Evaluating Fixed [3 -> 1] (Dense -> LLM) ===", ds)
-            res_3_1, rec_3_1 = evaluate_policy(
-                dataset=ds,
-                label="Fixed [3 -> 1] (Vec->LLM)",
-                engine=engine,
-                eval_samples=eval_samples,
-                device=device,
-                fixed_policy_type="fixed_3_1",
-                ref_2_1_records=ref_2_1_records,
-            )
-            all_summaries.append(res_3_1)
-            all_per_query[f"{ds}::Fixed [3 -> 1] (Vec->LLM)"] = rec_3_1
-            save_incremental_json(all_summaries, all_per_query, args.output_json)
+                logger.info("=== [%s] Evaluating Fixed [3 -> 1] (Dense -> LLM) ===", ds)
+                res_3_1, rec_3_1 = evaluate_policy(
+                    dataset=ds,
+                    label="Fixed [3 -> 1] (Vec->LLM)",
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    fixed_policy_type="fixed_3_1",
+                    ref_2_1_records=ref_2_1_records,
+                )
+                all_summaries.append(res_3_1)
+                all_per_query[f"{ds}::Fixed [3 -> 1] (Vec->LLM)"] = rec_3_1
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
 
-            logger.info("=== [%s] Evaluating Fixed Decompose [6 -> (3->5->1)* -> 1] ===", ds)
-            res_dec, rec_dec = evaluate_policy(
-                dataset=ds,
-                label="Fixed Decompose (Full Multi-Hop)",
-                engine=engine,
-                eval_samples=eval_samples,
-                device=device,
-                fixed_policy_type="fixed_decompose",
-                ref_2_1_records=ref_2_1_records,
-            )
-            all_summaries.append(res_dec)
-            all_per_query[f"{ds}::Fixed Decompose (Full Multi-Hop)"] = rec_dec
+                logger.info("=== [%s] Evaluating Fixed Decompose [6 -> (3->5->1)* -> 1] ===", ds)
+                res_dec, rec_dec = evaluate_policy(
+                    dataset=ds,
+                    label="Fixed Decompose (Full Multi-Hop)",
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    fixed_policy_type="fixed_decompose",
+                    ref_2_1_records=ref_2_1_records,
+                )
+                all_summaries.append(res_dec)
+                all_per_query[f"{ds}::Fixed Decompose (Full Multi-Hop)"] = rec_dec
 
-            # Zero-cost Heuristic Abstention Cascade baseline
-            res_casc, rec_casc = build_abstention_cascade_baseline(ds, rec_2_1, rec_dec)
-            all_summaries.append(res_casc)
-            all_per_query[f"{ds}::Heuristic Cascade ([2->1] -> Dec)"] = rec_casc
-            save_incremental_json(all_summaries, all_per_query, args.output_json)
+                # Zero-cost Heuristic Abstention Cascade baseline
+                res_casc, rec_casc = build_abstention_cascade_baseline(ds, rec_2_1, rec_dec)
+                all_summaries.append(res_casc)
+                all_per_query[f"{ds}::Heuristic Cascade ([2->1] -> Dec)"] = rec_casc
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
 
-        # 2. Evaluate SFT Baseline (Step 0)
-        if not args.skip_sft:
-            logger.info("=== [%s] Evaluating SFT Baseline (%s) ===", ds, SFT_MODEL_PATH)
-            res_sft, rec_sft = evaluate_policy(
-                dataset=ds,
-                label="SFT (step_0)",
-                engine=engine,
-                eval_samples=eval_samples,
-                device=device,
-                model=model,
-                adapter_name="sft_base",
-                tokenizer=tokenizer,
-                ref_2_1_records=ref_2_1_records,
-            )
-            all_summaries.append(res_sft)
-            all_per_query[f"{ds}::SFT (step_0)"] = rec_sft
-            save_incremental_json(all_summaries, all_per_query, args.output_json)
+            # 2. Evaluate SFT Baseline (Step 0)
+            if not args.skip_sft:
+                logger.info("=== [%s] Evaluating SFT Baseline (%s) ===", ds, SFT_MODEL_PATH)
+                res_sft, rec_sft = evaluate_policy(
+                    dataset=ds,
+                    label="SFT (step_0)",
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    model=model,
+                    adapter_name="sft_base",
+                    tokenizer=tokenizer,
+                    ref_2_1_records=ref_2_1_records,
+                )
+                all_summaries.append(res_sft)
+                all_per_query[f"{ds}::SFT (step_0)"] = rec_sft
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
 
-        # 3. Evaluate GRPO Checkpoints
-        for i, ckpt_path in enumerate(args.checkpoints):
-            load_path = ckpt_path
-            if os.path.isdir(os.path.join(ckpt_path, "active_rl")):
-                load_path = os.path.join(ckpt_path, "active_rl")
+            # 3. Evaluate GRPO Checkpoints
+            for i, ckpt_path in enumerate(args.checkpoints):
+                load_path = ckpt_path
+                if os.path.isdir(os.path.join(ckpt_path, "active_rl")):
+                    load_path = os.path.join(ckpt_path, "active_rl")
 
-            if not os.path.exists(load_path):
-                logger.warning("Checkpoint path not found, skipping: %s", load_path)
-                continue
+                if not os.path.exists(load_path):
+                    logger.warning("Checkpoint path not found, skipping: %s", load_path)
+                    continue
 
-            adapter_name = f"ckpt_{ds}_{i}"
-            label = "/".join(ckpt_path.strip("/").split("/")[-2:])
-            logger.info("=== [%s] Evaluating Checkpoint: %s ===", ds, label)
+                adapter_name = f"ckpt_{ds}_{i}"
+                label = "/".join(ckpt_path.strip("/").split("/")[-2:])
+                logger.info("=== [%s] Evaluating Checkpoint: %s ===", ds, label)
 
-            model.load_adapter(load_path, adapter_name=adapter_name, is_trainable=False)
-            res, rec = evaluate_policy(
-                dataset=ds,
-                label=label,
-                engine=engine,
-                eval_samples=eval_samples,
-                device=device,
-                model=model,
-                adapter_name=adapter_name,
-                tokenizer=tokenizer,
-                ref_2_1_records=ref_2_1_records,
-            )
-            all_summaries.append(res)
-            all_per_query[f"{ds}::{label}"] = rec
-            save_incremental_json(all_summaries, all_per_query, args.output_json)
-            model.delete_adapter(adapter_name)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                model.load_adapter(load_path, adapter_name=adapter_name, is_trainable=False)
+                res, rec = evaluate_policy(
+                    dataset=ds,
+                    label=label,
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    model=model,
+                    adapter_name=adapter_name,
+                    tokenizer=tokenizer,
+                    ref_2_1_records=ref_2_1_records,
+                )
+                all_summaries.append(res)
+                all_per_query[f"{ds}::{label}"] = rec
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
+                model.delete_adapter(adapter_name)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        finally:
+            engine.stop()
 
     # ── PRINT STANDARDIZED MAIN BENCHMARK TABLE ──────────────────────────────
     print("\n" + "=" * 130)

@@ -23,6 +23,12 @@ export $(grep -v '^#' ~/.env | xargs)
 
 echo "Starting W&B Agent for sweep $SWEEP_ID on $HOSTNAME"
 export HF_HOME=/scratch.hpc/$USER/.cache/huggingface
+export JAVA_HOME=/scratch.hpc/$USER/.local/java/jdk-21.0.4+7
+export APPTAINERENV_JAVA_HOME=$JAVA_HOME
+export APPTAINERENV_PATH=$JAVA_HOME/bin:$PATH
+export PYSERINI_CACHE=/scratch.hpc/$USER/.cache/pyserini
+mkdir -p "$PYSERINI_CACHE" logs
+export APPTAINERENV_PYSERINI_CACHE=$PYSERINI_CACHE
 
 # 2. The Container Wrap (WITH Ollama background server!)
 apptainer exec --nv  \
@@ -37,7 +43,7 @@ apptainer exec --nv  \
             export OLLAMA_KV_CACHE_TYPE=q8_0
             export OLLAMA_GPU_OVERHEAD=15032385536
             export OLLAMA_KEEP_ALIVE="5m"
-            export PYTORCH_ALLOC_CONF="expandable_segments:True"
+            export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
             export OLLAMA_HOST="127.0.0.1:$((11434 + SLURM_ARRAY_TASK_ID))"
             
@@ -46,7 +52,8 @@ apptainer exec --nv  \
             OLLAMA_PID=$!
             
             sleep 15
-            ./bin/ollama pull $LLM_MODEL
+            if [ -n "${LLM_MODEL:-}" ]; then ./bin/ollama pull "$LLM_MODEL"; fi
+            if [ -n "${SLM_MODEL:-}" ]; then ./bin/ollama pull "$SLM_MODEL"; fi
             
             echo "Running Wandb Agent for Sweep: $SWEEP_ID"
             source .venv/bin/activate

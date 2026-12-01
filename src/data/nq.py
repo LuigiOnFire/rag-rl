@@ -29,6 +29,7 @@ class NQStreamer(BaseStreamer):
             self.dataset = load_dataset("nq_open", split=self.split)
 
             self.total_size: int = len(self.dataset)  # full dataset size before any limit
+            self.dataset = self.dataset.add_column("_orig_idx", list(range(self.total_size)))
             
             if self.limit:
                 logger.info(f"Limiting dataset to first {self.limit} samples.")
@@ -43,20 +44,19 @@ class NQStreamer(BaseStreamer):
         Yields cleaned samples one by one.
         
         Args:
-            shuffle: If True, iterate in a random order (new seed each call).
+            shuffle: If True, iterate in a random order.
+            seed: Optional integer seed for deterministic shuffling.
         """
         if self.dataset is None:
-             raise ValueError("Dataset not initialized.")
+            raise ValueError("Dataset not initialized.")
         if shuffle:
             dataset = self.dataset.shuffle(seed=seed)
         else:
             dataset = self.dataset
-            
-        dataset = self.dataset.shuffle() if shuffle else self.dataset
         
-        # Enumerate to inject an ID since nq_open lacks native IDs
         for i, row in enumerate(dataset):
-            yield self._process_row(i, row)
+            orig_idx = row.get("_orig_idx", i)
+            yield self._process_row(orig_idx, row)
 
     def _process_row(self, index: int, row: Any) -> Dict:
         """

@@ -8,6 +8,7 @@ from src.env.state import GreenState, GreenHistoryItem
 from src.env.retriever import EphemeralRetriever
 from src.oracle.judge import SoftJudge
 from src.env.engine import GreenEngine
+from src.env.cost_table import get_offline_step_joules
 
 logging.getLogger().setLevel(logging.INFO)
 
@@ -19,11 +20,13 @@ try:
     with open("data/meta/cost_table.json", "r") as f:
         COST_TABLE = json.load(f)
 except FileNotFoundError:
-    logging.warning("cost_table.json not found. Using default costs (1.0).")
+    logging.warning("cost_table.json not found. Falling back to offline action energy table.")
     COST_TABLE = {}
 
 def get_cost(action_id: int) -> float:
-    return float(COST_TABLE.get(str(action_id), 1.0))
+    if str(action_id) in COST_TABLE:
+        return float(COST_TABLE[str(action_id)])
+    return get_offline_step_joules("hotpot", action_id)
 
 # Average number of subqueries assumed for decompose strategies when ranking cost.
 # Tune this to match your typical multi-hop question depth.
@@ -106,8 +109,12 @@ class OracleSearch(OracleInterface):
                 actions.ACTION_GEN_LLM,
             ]
             
-            # If we have decompose once active, don't allow further decomposition
-            if not self.decompose_once:
+            # If decompose_once is active, allow decomposition until it has been executed once
+            has_decomposed = any(
+                h.get('action_id') in (actions.ACTION_DEC_LLM, actions.ACTION_DEC_RSN)
+                for h in state.get('history', [])
+            )
+            if not self.decompose_once or not has_decomposed:
                 valid.append(actions.ACTION_DEC_LLM)
                 valid.append(actions.ACTION_DEC_RSN)
 
@@ -175,13 +182,8 @@ class OracleSearch(OracleInterface):
                 trace_logger.debug(f"JUDGE LOG -- Q: {question} | A: {final_answer} | GT: {ground_truth} | Correct: {is_correct} | Reason: {reason}")
                 
                 if is_correct:
-                    # Old Logic would keep looking for cheaper solutions
-                    # if cost < best_cost:
-                    #     best_cost = cost
-                    #     solution_node = current_node
-
-                    # New logic, do not continue searching
-                    # Just take this one and move on 
+                    # Best-first search guarantees the first popped solution is minimal-cost
+                    best_cost = cost
                     solution_node = current_node
                     break
                 else: 

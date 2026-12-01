@@ -44,19 +44,6 @@ os.makedirs(os.path.dirname(RUN_FILE), exist_ok=True)
 # Module-level cache placeholder
 _ACTION_TOKEN_TENSOR = None
 
-import shutil
-import subprocess
-
-HAS_SCONTROL = shutil.which("scontrol") is not None
-
-def get_node_or_job_info():
-    if not HAS_SCONTROL:
-        # Graceful fallback: return None or dummy defaults
-        return None
-
-    result = subprocess.check_output("scontrol show job ...", shell=True)
-    return parse_output(result)
-
 
 def load_director() -> Tuple[PeftModel, AutoTokenizer]:
     logger.info("Loading Base Model in native BF16 from %s...", BASE_MODEL)
@@ -106,7 +93,7 @@ def get_action_token_tensor(tokenizer, device) -> torch.Tensor:
     if _ACTION_TOKEN_TENSOR is None or _ACTION_TOKEN_TENSOR.device != device:
         token_ids = [
             tokenizer.encode(str(a), add_special_tokens=False)[-1]
-            for a in range(8)
+            for a in range(len(actions.ALL_ACTION_IDS))
         ]
         _ACTION_TOKEN_TENSOR = torch.tensor(token_ids, dtype=torch.long, device=device)
     return _ACTION_TOKEN_TENSOR
@@ -123,7 +110,7 @@ def get_director_action(model, tokenizer, state: GreenState, temperature: float 
         # Logits at the decision position
         next_token_logits = outputs.logits[0, -1, :]
 
-        # Slice logits strictly for action tokens 0 through 7
+        # Slice logits strictly for action tokens 0 through 8
         action_logits = next_token_logits[action_token_tensor]
         probs = torch.softmax(action_logits, dim=-1)
 
@@ -134,15 +121,16 @@ def get_director_action(model, tokenizer, state: GreenState, temperature: float 
             sampled_probs = torch.softmax(scaled_logits, dim=-1)
             chosen_idx = torch.multinomial(sampled_probs, num_samples=1).item()
 
+    num_actions = len(actions.ALL_ACTION_IDS)
     print("\n--- Action Probabilities (Constrained) ---")
-    for a in range(8):
-        print(f"Action {a}: {probs[a].item() * 100:5.2f}%")
+    for a in range(num_actions):
+        print(f"Action {a} ({actions.get_action_name(a)}): {probs[a].item() * 100:5.2f}%")
 
     with open(RUN_FILE, "a") as f:
         f.write(f"\n--- PROMPT ---\n{prompt}\n")
         f.write("--- ACTION PROBABILITIES ---\n")
-        for a in range(8):
-            f.write(f"Action {a}: {probs[a].item() * 100:.2f}%\n")
+        for a in range(num_actions):
+            f.write(f"Action {a} ({actions.get_action_name(a)}): {probs[a].item() * 100:.2f}%\n")
         f.write(f"--- SELECTED ACTION ID: {chosen_idx} (T={temperature}) ---\n")
 
     return chosen_idx
@@ -163,7 +151,7 @@ def run_hotpot_episode(model, tokenizer, sample: dict):
 
     for step in range(MAX_STEPS):
         action_id = get_director_action(model, tokenizer, state)
-        action_name = getattr(actions, f"ACTION_{action_id}", str(action_id))
+        action_name = actions.get_action_name(action_id)
         print(f"Step {step+1}/{MAX_STEPS} -> Decided Action: {action_id} ({action_name})")
 
         new_state = engine.step(state, action_id)

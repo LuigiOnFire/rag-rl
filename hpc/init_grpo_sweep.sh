@@ -14,6 +14,6 @@ srun -p l40s -N 1 -n 1 -c 2 -t 00:05:00 --mem 8G \
     --bind /scratch.hpc/$USER:/scratch.hpc/$USER \
     --env-file ~/.env \
     pytorch_2.4.0-cuda12.1-cudnn9-devel.sif \
-    .venv/bin/wandb sweep sweep.yaml
+    .venv/bin/wandb sweep grpo_sweep.yaml
 
 echo "Done! Copy your sweep ID above."

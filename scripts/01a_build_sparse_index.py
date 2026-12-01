@@ -2,11 +2,18 @@ import os
 import json
 import pickle
 import argparse
-from pyserini.index.lucene import LuceneIndexer
+import subprocess
+import sys
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--corpus-type", choices=["fullwiki", "squad_wiki"])
+    parser = argparse.ArgumentParser(description="Build Pyserini Lucene sparse index.")
+    parser.add_argument(
+        "--corpus-type",
+        default="fullwiki",
+        choices=["fullwiki", "squad_wiki"],
+        help="Corpus type to index (default: fullwiki).",
+    )
     args = parser.parse_args()
 
     # 1. Load your existing corpus
@@ -23,15 +30,11 @@ def main():
             # Pyserini needs 'id' and 'contents'
             f.write(json.dumps({"id": str(i), "contents": doc}) + "\n")
 
-# 3. Build the Lucene Index
+    # 3. Build the Lucene Index
     index_dir = f"data/indices/{args.corpus_type}_index"
     os.makedirs(index_dir, exist_ok=True) 
     
     print(f"Indexing documents from {jsonl_dir} to {index_dir}...")
-    
-    # Use subprocess to call the CLI with explicit storage flags
-    import subprocess
-    import sys
     
     cmd = [
         sys.executable, "-m", "pyserini.index.lucene",
@@ -49,4 +52,4 @@ def main():
     print("Lucene index complete!")
     
 if __name__ == "__main__":
-    main() 
+    main()

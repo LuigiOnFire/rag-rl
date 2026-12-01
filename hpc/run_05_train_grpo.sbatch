@@ -30,6 +30,8 @@ mkdir -p $PYSERINI_CACHE
 export APPTAINERENV_PYSERINI_CACHE=/scratch.hpc/$USER/.cache/pyserini
 
 
+mkdir -p logs
+
 # If no arguments are passed to sbatch, default to launching the v10 mixed-dataset run
 if [ $# -eq 0 ]; then
     set -- \
@@ -42,8 +44,7 @@ if [ $# -eq 0 ]; then
         --datasets hotpot,squad,nq
 fi
 
-ARGS="$@"
-echo "Passing arguments to training script: $ARGS"
+echo "Passing arguments to training script: $*"
 
 # 2. Container Execution
 export OLLAMA_HOST="127.0.0.1:${UNIQUE_PORT}"
@@ -58,13 +59,14 @@ export OLLAMA_MAX_LOADED_MODELS=2
 OLLAMA_PID=$!
 sleep 15
 
-./bin/ollama pull "$LLM_MODEL"
+if [ -n "${LLM_MODEL:-}" ]; then ./bin/ollama pull "$LLM_MODEL"; fi
+if [ -n "${SLM_MODEL:-}" ]; then ./bin/ollama pull "$SLM_MODEL"; fi
 
 apptainer exec --nv \
     --bind /scratch.hpc/$USER:/scratch.hpc/$USER \
     --env-file ~/.env \
     pytorch_2.4.0-cuda12.1-cudnn9-devel.sif \
-    .venv/bin/python -u scripts/05_train_grpo.py $ARGS
+    .venv/bin/python -u scripts/05_train_grpo.py "$@"
 
 kill "$OLLAMA_PID"
 

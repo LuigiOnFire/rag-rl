@@ -51,13 +51,15 @@ class GreenEngine:
                 if key.startswith("SLURM"):
                     hidden_slurm_vars[key] = os.environ.pop(key)
 
-            self.tracker = EmissionsTracker(
-                measure_power_secs=0.5,
-                save_to_file=False,
-                log_level="error"
-            )
-
-            self.tracker.start()
+            try:
+                self.tracker = EmissionsTracker(
+                    measure_power_secs=0.5,
+                    save_to_file=False,
+                    log_level="error"
+                )
+                self.tracker.start()
+            finally:
+                os.environ.update(hidden_slurm_vars)
     
     def get_cost(self, action_id: int) -> float:
         return COST_TABLE.get(str(action_id), 1.0)
@@ -245,7 +247,7 @@ class GreenEngine:
             # [6] or [7]: DECOMPOSITION (DEC_LLM / DEC_RSN)
             elif action_id in [actions.ACTION_DEC_LLM, actions.ACTION_DEC_RSN]:
                 reasoning_mode = (action_id == actions.ACTION_DEC_RSN)
-                plan_text, size_metrics = workers.generate_plan(state, reasoning_mode)
+                plan_text, size_metrics = workers.generate_plan(new_state, reasoning_mode)
                 
                 # Format the plan into subqueries
                 # Not sure how well this is going to work but we can iterate
@@ -265,7 +267,7 @@ class GreenEngine:
                     clean = line.strip().lstrip('1234567890.-* ')
                     if clean:
                         new_subs.append({
-                            "id": f"{i}",
+                            "id": i,
                             "question": clean,
                             "status": "PENDING",
                             "answer": None

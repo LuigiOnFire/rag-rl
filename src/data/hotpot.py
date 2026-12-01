@@ -51,7 +51,7 @@ class HotpotQAStreamer(BaseStreamer):
             
             if self.limit:
                 logger.info(f"Limiting dataset to first {self.limit} samples.")
-                self.dataset = self.dataset.select(range(self.limit))
+                self.dataset = self.dataset.select(range(min(self.limit, len(self.dataset))))
                 
         except Exception as e:
             logger.error(f"Failed to load HotpotQA: {e}")

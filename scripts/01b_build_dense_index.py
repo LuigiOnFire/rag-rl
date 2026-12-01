@@ -4,6 +4,7 @@ import pickle
 import argparse
 import numpy as np
 import faiss
+import torch
 from sentence_transformers import SentenceTransformer
 
 CORPUS_CONFIGS = {
@@ -55,7 +56,8 @@ def load_or_compute_embeddings(corpus_type: str, force_reencode: bool = False, b
     print(f"Loaded {len(documents):,} documents.")
 
     print("Loading embedding model BAAI/bge-base-en-v1.5...")
-    model = SentenceTransformer("BAAI/bge-base-en-v1.5", device="cuda")
+    encoder_device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = SentenceTransformer("BAAI/bge-base-en-v1.5", device=encoder_device)
 
     print(f"Encoding vectors with batch_size={batch_size} (normalize_embeddings=True)...")
     embeddings = model.encode(
@@ -170,7 +172,9 @@ def main():
         )
 
     # Step 3: Serialize
-    os.makedirs(os.path.dirname(out_faiss), exist_ok=True)
+    out_dir = os.path.dirname(out_faiss)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     print(f"Saving {args.index_type.upper()} index ({index.ntotal:,} vectors) to {out_faiss}...")
     faiss.write_index(index, out_faiss)
     print("Dense index generation complete!")

@@ -1,7 +1,7 @@
 import ollama
-from typing import List, TypedDict, Any
+import re
+from typing import List, Dict, Tuple, Any
 from src.env.state import GreenState, get_active_subquery
-from src.env.retriever import EphemeralRetriever
 import logging
 import os
 
@@ -94,7 +94,7 @@ def configure_worker_logging(log_path: str):
 
 
 # --- CORE SKILLS (Director Delegates These) ---
-def generate_answer(state: GreenState, use_llm: bool = False) -> str:
+def generate_answer(state: GreenState, use_llm: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Action 0/1: Synthesize facts into an answer.
     """
@@ -210,7 +210,7 @@ Main Question: "{question_text}"
     # [PHASE 1 UPDATE]: Return the tuple matching the engine.py unpack logic
     return answer, {"input_size": input_size, "output_size": output_size}
 
-def generate_query_for_keyword_search(state: GreenState, use_llm: bool = False) -> str:
+def generate_query_for_keyword_search(state: GreenState, use_llm: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Look at the state and output a search string.
     Does NOT connect to any database.
@@ -269,7 +269,7 @@ Search Query:
     output_size = len(answer.split())
     return answer, {"input_size": input_size, "output_size": output_size}
 
-def generate_query_for_vector_search(state: GreenState, use_llm: bool = False) -> str:
+def generate_query_for_vector_search(state: GreenState, use_llm: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Look at the state and output a search string.
     Does NOT connect to any database.
@@ -331,7 +331,7 @@ Search Query:
 
     return answer, {"input_size": input_size, "output_size": output_size}
     
-def generate_grade(state: GreenState, doc_text: str, use_llm: bool = False) -> str:
+def generate_grade(state: GreenState, doc_text: str, use_llm: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Action 4/5: The Director says 'Check this doc', the Worker reads it.
     """
@@ -360,7 +360,8 @@ Instruction: Reply with EXACTLY one word: "Relevant" or "Irrelevant".
     result = worker.generate(prompt).strip().lower()
 
     output_size = len(result.split())
-    return "Relevant" if "relevant" in result else "Irrelevant", {"input_size": input_size, "output_size": output_size}
+    is_relevant = bool(re.search(r"\brelevant\b", result)) and not bool(re.search(r"\birrelevant\b", result))
+    return "Relevant" if is_relevant else "Irrelevant", {"input_size": input_size, "output_size": output_size}
 
 def _format_history(history: List[Any]) -> str:
     """Formats the conversation history for the worker context."""
@@ -372,10 +373,10 @@ def _format_history(history: List[Any]) -> str:
         out.append(f"Action: {name} -> Obs: {obs}")
     return "\n".join(out)
 
-def generate_rewrite(state: GreenState) -> str:
+def generate_rewrite(state: GreenState) -> Tuple[str, Dict[str, int]]:
     active_sub = get_active_subquery(state)
     if active_sub is None:
-        return ""
+        return "", {"input_size": 0, "output_size": 0}
 
     # Gather the answers we already know
     resolved_context = []
@@ -407,7 +408,7 @@ Rewritten Query:"""
 
     return ans, {"input_size": input_size, "output_size": output_size}
 
-def generate_reasoning(state: GreenState, use_llm: bool = False) -> str:
+def generate_reasoning(state: GreenState, use_llm: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Action 4/5: Generates a short-term plan (SLM) or long-term strategy (LLM).
     """
@@ -485,7 +486,7 @@ def generate_reasoning(state: GreenState, use_llm: bool = False) -> str:
     # [PHASE 1 UPDATE]: Return the tuple matching the engine.py unpack logic
     return answer, {"input_size": input_size, "output_size": output_size}
     
-def generate_plan(state: GreenState, reasoning_mode = False) -> str:
+def generate_plan(state: GreenState, reasoning_mode: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Action 6/7 (Optional Support): Generates a step-by-step plan if the Director
     delegates the planning process entirely.

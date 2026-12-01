@@ -8,35 +8,34 @@ __pycache__/
 build/
 dist/
 downloads/
+.pytest_cache/
 
 # Byte-compiled / optimized / DLL files
-__pycache__/
 *.py[cod]
 *$py.class
 
 # VS Code
 .vscode/
 
-# Project Specific
-# Generated artifacts (optional - keep if you want to track starter data, ignore if large)
+# Environment & credentials
+.env
+
+# Project Specific Artifacts
 /data/
+/results/
 models/
 old_models/
 old_data/
 wandb/
 logs/
-ollama
+/bin/
 /ollama_models/
+/.cache/
 
-# Slurm stuff
+# Slurm / Container artifacts
 *.out
+*.err
 *.sif
 
 # Swapfiles
 *.swp
-
-# Data
-*.csv
-*.json
-*.yaml
-/.cache

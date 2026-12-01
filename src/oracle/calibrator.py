@@ -41,9 +41,9 @@ class EnergyCalibrator:
 
                 print(f"Calibrating {name}...")
 
-                # Initialize the retriever and GreenEngine
+                # Initialize the retriever and GreenEngine (offline_energy=True so only the calibrator's tracker runs)
                 retriever = EphemeralRetriever(documents=self.dummy_docs)
-                self.engine = GreenEngine(retriever=retriever)
+                self.engine = GreenEngine(retriever=retriever, offline_energy=True)
 
                 func = lambda s: self.engine.step(s, action_id, argument=None)
 

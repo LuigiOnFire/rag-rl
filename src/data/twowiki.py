@@ -37,16 +37,16 @@ class TwoWikiStreamer(BaseStreamer):
             
             if self.limit:
                 logger.info(f"Limiting dataset to first {self.limit} samples.")
-                self.dataset = self.dataset.select(range(self.limit))
+                self.dataset = self.dataset.select(range(min(self.limit, len(self.dataset))))
                 
         except Exception as e:
             logger.error(f"Failed to load 2Wiki: {e}")
             raise e
 
-    def stream(self, shuffle: bool = False) -> Generator[Dict[str, Any], None, None]:
+    def stream(self, shuffle: bool = False, seed: Optional[int] = None) -> Generator[Dict[str, Any], None, None]:
         if not hasattr(self, "dataset") or self.dataset is None:
-             raise ValueError("Dataset not initialized.")
-        dataset = self.dataset.shuffle() if shuffle else self.dataset
+            raise ValueError("Dataset not initialized.")
+        dataset = self.dataset.shuffle(seed=seed) if shuffle else self.dataset
         for row in dataset:
             yield self._process_row(row)
 

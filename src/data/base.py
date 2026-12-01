@@ -1,19 +1,19 @@
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Iterator
+from typing import Dict, Any, Iterator, Optional
 
 class BaseStreamer(ABC):
-    def __init__(self, split: str = "train", limit: int = 0):
+    def __init__(self, split: str = "train", limit: Optional[int] = None):
         self.split = split
         self.limit = limit
 
     @abstractmethod
-    def stream(self) -> Iterator[Dict[str, Any]]:
+    def stream(self, shuffle: bool = False, seed: Optional[int] = None) -> Iterator[Dict[str, Any]]:
         """
-        MUST yield dictionaries with exactly:
+        MUST yield dictionaries containing at least:
         {
             "question": str,
             "answer": str,
-            "corpus": List[Dict[str, str]] # [{'title': '...', 'content': '...'}]
+            "corpus": List[str]
         }
         """
         pass

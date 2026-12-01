@@ -70,7 +70,8 @@ apptainer exec --nv \
         sleep 15
         
         export OLLAMA_HOST="127.0.0.1:'"$UNIQUE_PORT"'"
-        ./bin/ollama pull $LLM_MODEL
+        if [ -n "${LLM_MODEL:-}" ]; then ./bin/ollama pull "$LLM_MODEL"; fi
+        if [ -n "${SLM_MODEL:-}" ]; then ./bin/ollama pull "$SLM_MODEL"; fi
         
         # Strip all SLURM variables before Python launches
         for var in $(compgen -v | grep "^SLURM_"); do

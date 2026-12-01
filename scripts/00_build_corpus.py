@@ -62,11 +62,14 @@ def stream_squad_wiki_tsv(gz_path):
     """Stream SQuAD Wikipedia (DPR) from TSV.gz format."""
     print(f"Streaming from {gz_path}...")
     with gzip.open(gz_path, "rt", encoding="utf-8") as f:
-        for line in f:
+        for line_idx, line in enumerate(f):
             parts = line.rstrip("\n").split("\t")
             if len(parts) >= 2:
                 passage_id, text = parts[0], parts[1]
                 title = parts[2] if len(parts) > 2 else ""
+                # Skip TSV header row (e.g., "id\ttext\ttitle")
+                if line_idx == 0 and passage_id.strip().lower() == "id" and text.strip().lower() == "text":
+                    continue
                 # Format: "title: text"
                 full_text = f"{title}: {text}" if title else text
                 yield full_text

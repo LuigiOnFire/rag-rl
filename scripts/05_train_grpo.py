@@ -276,8 +276,10 @@ def sample_action(
 
         if forced_action_id is not None:
             action_idx = forced_action_id
+        elif temperature <= 0.0:
+            action_idx = torch.argmax(action_logits).item()
         else:
-            scaled_logits = action_logits / max(temperature, 1e-4)
+            scaled_logits = action_logits / temperature
             probs = torch.softmax(scaled_logits, dim=-1)
             action_idx = torch.multinomial(probs, num_samples=1).item()
         
@@ -528,7 +530,9 @@ def main():
     parser = argparse.ArgumentParser(description="GRPO Training for GreenRAG")
     parser.add_argument("--learning_rate", type=float, default=1.0e-6)
     parser.add_argument("--kl_coef", type=float, default=0.0015)
-    parser.add_argument("--danger_pay_base", type=float, default=0.10)
+    parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="PPO clipping epsilon")
+    parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
+    parser.add_argument("--danger_pay_base", type=float, default=0.10, help="Deprecated (retained for CLI compatibility)")
     parser.add_argument("--run_name", type=str, default="greenrag-grpo-baseline")
     parser.add_argument("--output_dir", type=str, default="models/green-rag-grpo-baseline")
     parser.add_argument("--gradient_accum", type=int, default=8)
@@ -536,7 +540,15 @@ def main():
     parser.add_argument("--resume_from", type=str, default=None, help="Path to checkpoint directory to resume from")
     parser.add_argument("--start_step", type=int, default=0, help="Step number to resume training from")
     parser.add_argument("--datasets", type=str, default="hotpot", help="Comma-separated dataset names, e.g., 'hotpot' or 'hotpot,squad'")
+    parser.add_argument(
+        "--corpus_type",
+        type=str,
+        default=None,
+        choices=["fullwiki", "squad_wiki", "dpr_wiki"],
+        help="Override retrieval corpus (defaults to squad_wiki for squad/nq-only runs, fullwiki otherwise)",
+    )
     parser.add_argument("--total_steps", type=int, default=2000, help="Total training steps")
+    parser.add_argument("--no_wandb", "--no-wandb", dest="no_wandb", action="store_true", help="Disable Weights & Biases logging")
     parser.add_argument(
         "--no-force-trajectory",
         "--no_force_trajectory",
@@ -546,11 +558,12 @@ def main():
     )
 
     args = parser.parse_args()
+    use_wandb = USE_WANDB and not args.no_wandb
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     os.makedirs(args.output_dir, exist_ok=True)
 
-    if USE_WANDB:
+    if use_wandb:
         # Hide SLURM variables from wandb to stop 'scontrol' shell spam
         os.environ.pop("SLURM_JOBID", None)
         os.environ.pop("SLURM_JOB_ID", None)
@@ -586,7 +599,11 @@ def main():
             module.p = 0.0
 
     model.set_adapter("active_rl")
-    optimizer = AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=args.learning_rate)
+    optimizer = AdamW(
+        filter(lambda p: p.requires_grad, model.parameters()),
+        lr=args.learning_rate,
+        betas=(args.adam_beta1, 0.999),
+    )
     if args.start_step > 0:
         warmup_scheduler = LambdaLR(optimizer, lr_lambda=lambda _: 1.0)
     else:
@@ -595,11 +612,16 @@ def main():
             lr_lambda=lambda update: min(1.0, (update + 1) / 40.0),
         )
 
-    retriever = GlobalRetriever.get_instance(corpus_type="fullwiki", index_type="hnsw")
-    engine = GreenEngine(retriever=retriever, offline_energy=True)
-
     # 1. Initialize training data stream
     dataset_list = [d.strip() for d in args.datasets.split(",") if d.strip()]
+    if not dataset_list:
+        raise ValueError("--datasets must specify at least one dataset name.")
+    corpus_type = args.corpus_type or (
+        "squad_wiki" if set(dataset_list).issubset({"squad", "nq"}) else "fullwiki"
+    )
+    retriever = GlobalRetriever.get_instance(corpus_type=corpus_type, index_type="hnsw")
+    engine = GreenEngine(retriever=retriever, offline_energy=True)
+
     configs = {}
     for d in dataset_list:
         configs[d] = {"setting": "fullwiki", "split": "train"} if d == "hotpot" else {"split": "train"}
@@ -610,6 +632,15 @@ def main():
         configs=configs
     )
     data_iter = streamer.stream()
+
+    def _next_train_sample():
+        nonlocal data_iter
+        try:
+            return next(data_iter)
+        except StopIteration:
+            logger.info("Training dataset stream exhausted; restarting epoch stream...")
+            data_iter = streamer.stream()
+            return next(data_iter)
 
     # Pre-load deterministic evaluation samples ONCE
     logger.info("Pre-loading %d deterministic evaluation samples...", EVAL_SAMPLES)
@@ -631,170 +662,176 @@ def main():
     logger.info("Beginning GRPO training across %d steps...", args.total_steps)
     optimizer.zero_grad()
 
-    
-    for step in range(args.start_step, args.total_steps):
-        batch_samples = [next(data_iter) for _ in range(BATCH_SIZE)]
-        
-        batch_rewards = []
-        batch_scaled_loss = 0.0
-        batch_mean_kl = 0.0
-
-        batch_correct = []
-        batch_joules = []
-        action_counts = {
-            "generate": 0, "keyword": 0, "dense": 0, "decompose": 0, "reason": 0
-        }
-        total_actions = 0
-
-        lockstep_states = []
-        forced_actions = []
-        lockstep_samples = []
-        for sample in batch_samples:
-            question = sample["question"]
-            ground_truth = sample["answer"]
-            dataset = sample.get("dataset", "hotpot")
-            logger.info(f"\n--- Processing Q: {question[:80]}... ---")
-            lockstep_samples.append((question, ground_truth, dataset))
-            for g in range(NUM_GENERATIONS):
-                lockstep_states.append(create_initial_state(question, ground_truth, dataset=dataset))
-                forced_actions.append(
-                    actions.ACTION_DEC_LLM
-                    if g == 0 and not args.no_force_trajectory
-                    else None
-                )
-
-        lockstep_trajs, lockstep_final_states, lockstep_format_valid = rollout_batch_parallel(
-            model,
-            tokenizer,
-            engine,
-            lockstep_states,
-            forced_actions,
-            device,
-            temperature=0.8,
-            max_workers=8,
-        )
-
-        for sample_idx, (question, ground_truth, dataset) in enumerate(lockstep_samples):
-            start = sample_idx * NUM_GENERATIONS
-            trajectories = lockstep_trajs[start:start + NUM_GENERATIONS]
-            rewards = []
-            correct_flags = []
-
-            for g, (traj, final_state, format_valid) in enumerate(zip(
-                trajectories,
-                lockstep_final_states[start:start + NUM_GENERATIONS],
-                lockstep_format_valid[start:start + NUM_GENERATIONS],
-            ), start=1):
-                r, is_correct = compute_reward(
-                    final_state,
-                    ground_truth,
-                    question,
-                    format_valid,
-                    joule_lambda=args.joule_lambda,
-                )
-                rewards.append(r)
-                correct_flags.append(is_correct)
-                batch_correct.append(float(is_correct))
-                batch_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
-
-                for t_step in traj:
-                    total_actions += 1
-                    aid = t_step["action_id"]
-                    if aid in _GENERATE_IDS: action_counts["generate"] += 1
-                    elif aid in _KEYWORD_IDS: action_counts["keyword"] += 1
-                    elif aid in _DENSE_IDS: action_counts["dense"] += 1
-                    elif aid in _DECOMPOSE_IDS: action_counts["decompose"] += 1
-                    elif aid in _REASON_IDS: action_counts["reason"] += 1
-
-                act_sequence = " -> ".join(str(t["action_id"]) for t in traj)
-                logger.info(f"  Gen {g}/{NUM_GENERATIONS} | Path: [{act_sequence}] | Reward: {r:.3f}")
-
-            batch_rewards.extend(rewards)
-            sample_scaled_loss, sample_mean_kl = grpo_loss(
-                model, tokenizer, trajectories, rewards, correct_flags,
-                args.joule_lambda, device,
-                batch_scale=BATCH_SIZE * args.gradient_accum,
-                kl_coef=args.kl_coef,
-                no_force_trajectory=args.no_force_trajectory,
-            )
-            batch_scaled_loss += sample_scaled_loss
-            batch_mean_kl += sample_mean_kl
-
-            torch.cuda.empty_cache()
-
-        if (step + 1) % args.gradient_accum == 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
-            optimizer.step()
-            optimizer.zero_grad()
-            warmup_scheduler.step()
-            torch.cuda.empty_cache()
-
-        avg_loss = batch_scaled_loss / BATCH_SIZE
-        avg_kl = batch_mean_kl / BATCH_SIZE
-        safe_total_actions = max(1, total_actions)
-
-        logger.info(
-            "\nStep [%d/%d] | Mean Batch Reward: %.3f | Loss: %.4f | KL: %.4f",
-            step + 1, args.total_steps, np.mean(batch_rewards), avg_loss, avg_kl
-        )
-
-        if USE_WANDB:
-            wandb.log({
-                "train/reward_mean": np.mean(batch_rewards),
-                "train/loss": avg_loss,
-                "train/kl": avg_kl,
-                "metrics/accuracy": np.mean(batch_correct),
-                "metrics/mean_joules": np.mean(batch_joules),
-                "tools/generate_pct": action_counts["generate"] / safe_total_actions,
-                "tools/keyword_pct": action_counts["keyword"] / safe_total_actions,
-                "tools/dense_pct": action_counts["dense"] / safe_total_actions,
-                "tools/decompose_pct": action_counts["decompose"] / safe_total_actions,
-                "tools/reason_pct": action_counts["reason"] / safe_total_actions,
-                "step": step + 1,
-            })
-
-        if (step + 1) % SAVE_EVERY == 0:
-            ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
-            model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
-            logger.info("Saved checkpoint to %s", ckpt_path)
-
-        if (step + 1) % EVAL_EVERY == 0:
-            logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
-            model.eval()
-            eval_accuracy = 0.0
-
-            for eval_sample in fixed_eval_samples:
-                logger.info(f"  [Eval] Q: {eval_sample['question'][:80]}")
-                init_state = create_initial_state(
-                    eval_sample["question"],
-                    eval_sample.get("answer", ""),
-                    dataset=eval_sample.get("dataset", "hotpot"),
-                )
-                
-                traj, final_state, format_valid = rollout_one_trajectory(
-                    model, tokenizer, engine, init_state, device, temperature=0.0
-                )
-                
-                _, is_correct = compute_reward(
-                    final_state, 
-                    eval_sample["answer"], 
-                    eval_sample["question"], 
-                    format_valid, 
-                    joule_lambda=args.joule_lambda
-                )
-
-                eval_accuracy += float(is_correct)
-                logger.info(f"  [Eval] Correct: {is_correct}")
-
-            if len(fixed_eval_samples) > 0:
-                mean_eval_acc = eval_accuracy / len(fixed_eval_samples)
-                logger.info(f"  => Mean Evaluation Accuracy: {mean_eval_acc:.4f}")
-                if USE_WANDB:
-                    wandb.log({"eval/accuracy": mean_eval_acc, "step": step + 1})
+    try:
+        for step in range(args.start_step, args.total_steps):
+            batch_samples = [_next_train_sample() for _ in range(BATCH_SIZE)]
             
-            model.train()
-            torch.cuda.empty_cache()
-            logger.info(f"{'='*60}")
+            batch_rewards = []
+            batch_scaled_loss = 0.0
+            batch_mean_kl = 0.0
+
+            batch_correct = []
+            batch_joules = []
+            action_counts = {
+                "generate": 0, "keyword": 0, "dense": 0, "decompose": 0, "reason": 0
+            }
+            total_actions = 0
+
+            lockstep_states = []
+            forced_actions = []
+            lockstep_samples = []
+            for sample in batch_samples:
+                question = sample["question"]
+                ground_truth = sample["answer"]
+                dataset = sample.get("dataset", "hotpot")
+                logger.info(f"\n--- Processing Q: {question[:80]}... ---")
+                lockstep_samples.append((question, ground_truth, dataset))
+                for g in range(NUM_GENERATIONS):
+                    lockstep_states.append(create_initial_state(question, ground_truth, dataset=dataset))
+                    forced_actions.append(
+                        actions.ACTION_DEC_LLM
+                        if g == 0 and not args.no_force_trajectory
+                        else None
+                    )
+
+            lockstep_trajs, lockstep_final_states, lockstep_format_valid = rollout_batch_parallel(
+                model,
+                tokenizer,
+                engine,
+                lockstep_states,
+                forced_actions,
+                device,
+                temperature=0.8,
+                max_workers=8,
+            )
+
+            for sample_idx, (question, ground_truth, dataset) in enumerate(lockstep_samples):
+                start = sample_idx * NUM_GENERATIONS
+                trajectories = lockstep_trajs[start:start + NUM_GENERATIONS]
+                rewards = []
+                correct_flags = []
+
+                for g, (traj, final_state, format_valid) in enumerate(zip(
+                    trajectories,
+                    lockstep_final_states[start:start + NUM_GENERATIONS],
+                    lockstep_format_valid[start:start + NUM_GENERATIONS],
+                ), start=1):
+                    r, is_correct = compute_reward(
+                        final_state,
+                        ground_truth,
+                        question,
+                        format_valid,
+                        joule_lambda=args.joule_lambda,
+                    )
+                    rewards.append(r)
+                    correct_flags.append(is_correct)
+                    batch_correct.append(float(is_correct))
+                    batch_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
+
+                    for t_step in traj:
+                        total_actions += 1
+                        aid = t_step["action_id"]
+                        if aid in _GENERATE_IDS: action_counts["generate"] += 1
+                        elif aid in _KEYWORD_IDS: action_counts["keyword"] += 1
+                        elif aid in _DENSE_IDS: action_counts["dense"] += 1
+                        elif aid in _DECOMPOSE_IDS: action_counts["decompose"] += 1
+                        elif aid in _REASON_IDS: action_counts["reason"] += 1
+
+                    act_sequence = " -> ".join(str(t["action_id"]) for t in traj)
+                    logger.info(f"  Gen {g}/{NUM_GENERATIONS} | Path: [{act_sequence}] | Reward: {r:.3f}")
+
+                batch_rewards.extend(rewards)
+                sample_scaled_loss, sample_mean_kl = grpo_loss(
+                    model, tokenizer, trajectories, rewards, correct_flags,
+                    args.joule_lambda, device,
+                    batch_scale=BATCH_SIZE * args.gradient_accum,
+                    kl_coef=args.kl_coef,
+                    clip_eps=args.clip_eps,
+                    no_force_trajectory=args.no_force_trajectory,
+                )
+                batch_scaled_loss += sample_scaled_loss
+                batch_mean_kl += sample_mean_kl
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            if (step + 1) % args.gradient_accum == 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+                optimizer.step()
+                optimizer.zero_grad()
+                warmup_scheduler.step()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            avg_loss = batch_scaled_loss / BATCH_SIZE
+            avg_kl = batch_mean_kl / BATCH_SIZE
+            safe_total_actions = max(1, total_actions)
+
+            logger.info(
+                "\nStep [%d/%d] | Mean Batch Reward: %.3f | Loss: %.4f | KL: %.4f",
+                step + 1, args.total_steps, np.mean(batch_rewards), avg_loss, avg_kl
+            )
+
+            if use_wandb:
+                wandb.log({
+                    "train/reward_mean": np.mean(batch_rewards),
+                    "train/loss": avg_loss,
+                    "train/kl": avg_kl,
+                    "metrics/accuracy": np.mean(batch_correct),
+                    "metrics/mean_joules": np.mean(batch_joules),
+                    "tools/generate_pct": action_counts["generate"] / safe_total_actions,
+                    "tools/keyword_pct": action_counts["keyword"] / safe_total_actions,
+                    "tools/dense_pct": action_counts["dense"] / safe_total_actions,
+                    "tools/decompose_pct": action_counts["decompose"] / safe_total_actions,
+                    "tools/reason_pct": action_counts["reason"] / safe_total_actions,
+                    "step": step + 1,
+                })
+
+            if (step + 1) % SAVE_EVERY == 0:
+                ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
+                model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
+                logger.info("Saved checkpoint to %s", ckpt_path)
+
+            if (step + 1) % EVAL_EVERY == 0:
+                logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
+                model.eval()
+                eval_accuracy = 0.0
+
+                for eval_sample in fixed_eval_samples:
+                    logger.info(f"  [Eval] Q: {eval_sample['question'][:80]}")
+                    init_state = create_initial_state(
+                        eval_sample["question"],
+                        eval_sample.get("answer", ""),
+                        dataset=eval_sample.get("dataset", "hotpot"),
+                    )
+                    
+                    traj, final_state, format_valid = rollout_one_trajectory(
+                        model, tokenizer, engine, init_state, device, temperature=0.0
+                    )
+                    
+                    _, is_correct = compute_reward(
+                        final_state, 
+                        eval_sample["answer"], 
+                        eval_sample["question"], 
+                        format_valid, 
+                        joule_lambda=args.joule_lambda
+                    )
+
+                    eval_accuracy += float(is_correct)
+                    logger.info(f"  [Eval] Correct: {is_correct}")
+
+                if len(fixed_eval_samples) > 0:
+                    mean_eval_acc = eval_accuracy / len(fixed_eval_samples)
+                    logger.info(f"  => Mean Evaluation Accuracy: {mean_eval_acc:.4f}")
+                    if use_wandb:
+                        wandb.log({"eval/accuracy": mean_eval_acc, "step": step + 1})
+                
+                model.train()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                logger.info(f"{'='*60}")
+    finally:
+        engine.stop()
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,519 @@
+"""
+Unit tests for the GreenRAG / CostAware-RAG GRPO pipeline.
+
+Runs with Python's standard `unittest` runner (`python3 -m unittest discover -s tests -v`),
+stubbing heavy optional ML dependencies when executed in a lightweight environment.
+"""
+
+import ast
+import gzip
+import importlib
+import importlib.util
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _ensure_stub_modules():
+    """Install lightweight stubs only for optional heavy deps not installed locally."""
+
+    def _stub_module(name, attrs=None):
+        if name in sys.modules:
+            return sys.modules[name]
+        try:
+            return importlib.import_module(name)
+        except Exception:
+            mod = types.ModuleType(name)
+            for k, v in (attrs or {}).items():
+                setattr(mod, k, v)
+            sys.modules[name] = mod
+            return mod
+
+    # Minimal numpy stub if missing
+    if importlib.util.find_spec("numpy") is None and "numpy" not in sys.modules:
+        _stub_module("numpy", {
+            "mean": lambda xs: sum(xs) / len(xs) if xs else 0.0,
+            "median": lambda xs: sorted(xs)[len(xs) // 2] if xs else 0.0,
+            "dot": lambda a, b: [sum(x * y for x, y in zip(row, b)) for row in a],
+            "argsort": lambda xs: sorted(range(len(xs)), key=lambda i: xs[i]),
+            "ndarray": list,
+        })
+
+    # Minimal torch stub if missing
+    if importlib.util.find_spec("torch") is None and "torch" not in sys.modules:
+        class _FakeTensor:
+            def __init__(self, data, dtype=None, device="cpu"):
+                self.data = data if isinstance(data, list) else (list(data) if isinstance(data, tuple) else data)
+                self.dtype = dtype
+                self.device = device
+
+            def __len__(self):
+                return len(self.data)
+
+            def __getitem__(self, idx):
+                if isinstance(idx, slice):
+                    return _FakeTensor(self.data[idx], self.dtype, self.device)
+                if isinstance(idx, _FakeTensor):
+                    return _FakeTensor([self.data[i] for i in idx.data], self.dtype, self.device)
+                val = self.data[idx]
+                return _FakeTensor(val, self.dtype, self.device)
+
+            def __setitem__(self, idx, val):
+                if isinstance(idx, slice):
+                    indices = range(*idx.indices(len(self.data)))
+                    for i in indices:
+                        self.data[i] = val
+                elif isinstance(idx, list):
+                    for i in idx:
+                        self.data[i] = val
+                else:
+                    self.data[idx] = val
+
+            def __eq__(self, other):
+                other_data = other.data if isinstance(other, _FakeTensor) else other
+                if isinstance(other_data, list):
+                    return _FakeTensor([a == b for a, b in zip(self.data, other_data)], bool, self.device)
+                return _FakeTensor([a == other_data for a in self.data], bool, self.device)
+
+            def __invert__(self):
+                return _FakeTensor([not bool(x) for x in self.data], bool, self.device)
+
+            def clone(self):
+                if isinstance(self.data, list) and self.data and isinstance(self.data[0], list):
+                    return _FakeTensor([list(r) for r in self.data], self.dtype, self.device)
+                return _FakeTensor(list(self.data) if isinstance(self.data, list) else self.data, self.dtype, self.device)
+
+            def float(self):
+                return _FakeTensor([float(x) for x in self.data], float, self.device)
+
+            def masked_fill(self, mask, value):
+                m = mask.data if isinstance(mask, _FakeTensor) else mask
+                return _FakeTensor([value if flag else x for x, flag in zip(self.data, m)], self.dtype, self.device)
+
+            def detach(self):
+                return self
+
+            def to(self, device):
+                self.device = device
+                return self
+
+            def item(self):
+                return self.data[0] if isinstance(self.data, list) else self.data
+
+        class _NoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        import math
+
+        def _log_softmax(t, dim=-1):
+            m = max(t.data)
+            exps = [math.exp(x - m) for x in t.data]
+            s = sum(exps)
+            return _FakeTensor([x - m - math.log(s) for x in t.data], float, t.device)
+
+        def _softmax(t, dim=-1):
+            m = max(t.data)
+            exps = [math.exp(x - m) for x in t.data]
+            s = sum(exps)
+            return _FakeTensor([e / s for e in exps], float, t.device)
+
+        torch_nn = _stub_module("torch.nn", {"Dropout": type("Dropout", (), {})})
+        torch_nn_f = _stub_module("torch.nn.functional", {"log_softmax": _log_softmax, "softmax": _softmax})
+        torch_optim = _stub_module("torch.optim", {"AdamW": object})
+        torch_sched = _stub_module("torch.optim.lr_scheduler", {"LambdaLR": object})
+        torch_mod = _stub_module("torch", {
+            "Tensor": _FakeTensor,
+            "tensor": lambda data, dtype=None, device="cpu": _FakeTensor(data, dtype=dtype, device=device),
+            "zeros": lambda n, dtype=None, device="cpu": _FakeTensor([False] * n if dtype is bool else [0.0] * n, dtype=dtype, device=device),
+            "all": lambda t: all(t.data),
+            "argmax": lambda t: _FakeTensor(max(range(len(t.data)), key=lambda i: t.data[i])),
+            "softmax": _softmax,
+            "multinomial": lambda probs, num_samples=1: (_ for _ in ()).throw(AssertionError("multinomial should not be called at temperature=0")),
+            "no_grad": _NoGrad,
+            "bool": bool,
+            "long": int,
+            "float32": float,
+            "bfloat16": float,
+            "device": str,
+            "cuda": types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
+            "nn": torch_nn,
+            "optim": torch_optim,
+        })
+        torch_nn.functional = torch_nn_f
+        torch_optim.lr_scheduler = torch_sched
+        _ = torch_mod
+
+    if importlib.util.find_spec("ollama") is None:
+        _stub_module("ollama", {"chat": lambda **kwargs: {"message": {"content": ""}}})
+    if importlib.util.find_spec("codecarbon") is None:
+        class _DummyTracker:
+            def __init__(self, **kwargs):
+                pass
+            def start(self):
+                pass
+            def stop(self):
+                pass
+            def start_task(self, name):
+                pass
+            def stop_task(self, name):
+                return types.SimpleNamespace(energy_consumed=0.0)
+        _stub_module("codecarbon", {"EmissionsTracker": _DummyTracker})
+    if importlib.util.find_spec("rank_bm25") is None:
+        class _DummyBM25:
+            def __init__(self, corpus):
+                self.corpus = corpus
+            def get_top_n(self, query, docs, n=3):
+                return docs[:n]
+        _stub_module("rank_bm25", {"BM25Okapi": _DummyBM25})
+    if importlib.util.find_spec("sentence_transformers") is None:
+        class _DummyST:
+            def __init__(self, *args, **kwargs):
+                pass
+            def encode(self, texts, **kwargs):
+                if isinstance(texts, str):
+                    return [1.0, 0.0]
+                return [[1.0, 0.0] for _ in texts]
+        _stub_module("sentence_transformers", {"SentenceTransformer": _DummyST})
+    if importlib.util.find_spec("datasets") is None:
+        _stub_module("datasets", {"Dataset": object, "load_dataset": lambda *a, **kw: None})
+    if importlib.util.find_spec("transformers") is None:
+        class _DummyCollator:
+            def __init__(self, tokenizer=None, mlm=False):
+                self.tokenizer = tokenizer
+                self.mlm = mlm
+            def torch_call(self, examples):
+                import torch
+                seqs = [e["input_ids"] if isinstance(e, dict) else e for e in examples]
+                return {"labels": torch.tensor([list(s) for s in seqs])}
+        _stub_module("transformers", {
+            "AutoTokenizer": object,
+            "AutoModelForCausalLM": object,
+            "DataCollatorForLanguageModeling": _DummyCollator,
+        })
+    if importlib.util.find_spec("peft") is None:
+        _stub_module("peft", {"LoraConfig": object, "get_peft_model": object, "PeftModel": object})
+    if importlib.util.find_spec("trl") is None:
+        _stub_module("trl", {})
+        _stub_module("trl.trainer", {})
+        _stub_module("trl.trainer.sft_trainer", {"SFTTrainer": object})
+        _stub_module("trl.trainer.sft_config", {"SFTConfig": object})
+    if importlib.util.find_spec("wandb") is None:
+        _stub_module("wandb", {"init": lambda **kw: None, "log": lambda *a, **kw: None})
+    if importlib.util.find_spec("requests") is None:
+        _stub_module("requests", {"get": lambda *a, **kw: None, "exceptions": types.SimpleNamespace(HTTPError=Exception)})
+    if importlib.util.find_spec("tqdm") is None:
+        _stub_module("tqdm", {"tqdm": lambda x, **kw: x})
+
+
+_ensure_stub_modules()
+
+
+def _load_script_module(rel_path: str, module_name: str):
+    spec = importlib.util.spec_from_file_location(module_name, str(REPO_ROOT / rel_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSoftJudge(unittest.TestCase):
+    def test_refusal_word_boundaries(self):
+        from src.oracle.judge import SoftJudge
+
+        judge = SoftJudge()
+        # True refusals must fail
+        for bad in ("", "None", "null", "I don't know", "No relevant information found."):
+            ok, reason = judge.judge(bad, "Paris", "What is the capital of France?")
+            self.assertFalse(ok, f"Expected refusal failure for {bad!r}")
+            self.assertEqual(reason, "Refusal")
+
+        # Valid answers containing "none" or "null" as substrings must NOT be treated as refusals
+        ok_anemone, _ = judge.judge("Sea anemone", "Sea anemone", "What animal lives with clownfish?")
+        self.assertTrue(ok_anemone)
+
+        ok_annulled, _ = judge.judge("annulled", "annulled", "What happened to the marriage?")
+        self.assertTrue(ok_annulled)
+
+
+class TestWorkers(unittest.TestCase):
+    def test_generate_grade_distinguishes_irrelevant(self):
+        from src.agent import workers
+        from src.env.state import create_initial_state
+
+        state = create_initial_state("Who wrote Hamlet?")
+        with mock.patch.object(workers.slm_worker, "generate", return_value="Irrelevant"):
+            label, meta = workers.generate_grade(state, "Unrelated doc", use_llm=False)
+            self.assertEqual(label, "Irrelevant")
+            self.assertIn("input_size", meta)
+
+        with mock.patch.object(workers.slm_worker, "generate", return_value="Relevant"):
+            label, _ = workers.generate_grade(state, "Shakespeare wrote Hamlet", use_llm=False)
+            self.assertEqual(label, "Relevant")
+
+    def test_generate_rewrite_always_returns_tuple(self):
+        from src.agent import workers
+        from src.env.state import create_initial_state
+
+        state = create_initial_state("Simple question")
+        res = workers.generate_rewrite(state)
+        self.assertIsInstance(res, tuple)
+        self.assertEqual(len(res), 2)
+        self.assertEqual(res[0], "")
+        self.assertEqual(res[1], {"input_size": 0, "output_size": 0})
+
+
+class TestRetrieverAndEngine(unittest.TestCase):
+    def test_openai_api_key_not_clobbered(self):
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-user-key"}, clear=False):
+            import src.env.retriever as ret_mod
+            importlib.reload(ret_mod)
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "sk-user-key")
+
+    def test_resolve_dense_paths_squad_dpr_alias(self):
+        from src.env.retriever import GlobalRetriever
+
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                os.makedirs("data/meta", exist_ok=True)
+                Path("data/meta/retriever_dense_squad_wiki_hnsw.faiss").write_bytes(b"idx")
+                Path("data/meta/squad_wiki_corpus.pkl").write_bytes(b"pkl")
+
+                dense_path, text_path = GlobalRetriever._resolve_dense_paths("dpr_wiki", "hnsw")
+                self.assertEqual(dense_path, "data/meta/retriever_dense_squad_wiki_hnsw.faiss")
+                self.assertEqual(text_path, "data/meta/squad_wiki_corpus.pkl")
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_unknown_corpus_and_missing_dense_raise_exceptions(self):
+        from src.env import retriever as ret_mod
+
+        fake_searcher = mock.MagicMock()
+        with mock.patch.object(ret_mod, "LuceneSearcher", fake_searcher):
+            with self.assertRaises(ValueError):
+                ret_mod.GlobalRetriever(corpus_type="bogus_corpus", use_dense=False)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                orig_cwd = os.getcwd()
+                os.chdir(tmp)
+                try:
+                    with self.assertRaises(FileNotFoundError):
+                        ret_mod.GlobalRetriever(corpus_type="fullwiki", use_dense=True)
+                finally:
+                    os.chdir(orig_cwd)
+
+    def test_engine_preserves_slurm_env_and_int_subquery_ids(self):
+        from src.agent import actions, workers
+        from src.env.engine import GreenEngine
+        from src.env.retriever import EphemeralRetriever
+        from src.env.state import create_initial_state
+
+        retriever = EphemeralRetriever(["Paris: Capital of France."])
+        with mock.patch.dict(os.environ, {"SLURM_JOB_ID": "123456"}, clear=False):
+            engine = GreenEngine(retriever=retriever, offline_energy=False)
+            self.assertEqual(os.environ.get("SLURM_JOB_ID"), "123456")
+            engine.stop()
+
+        offline_engine = GreenEngine(retriever=retriever, offline_energy=True)
+        state = create_initial_state("Compare A and B", dataset="squad")
+        with mock.patch.object(workers, "generate_plan", return_value=("1. What is A?\n2. What is B?", {"input_size": 10, "output_size": 8})):
+            next_state = offline_engine.step(state, actions.ACTION_DEC_LLM)
+
+        self.assertEqual(len(next_state["subqueries"]), 2)
+        self.assertIsInstance(next_state["subqueries"][0]["id"], int)
+        self.assertGreater(next_state["total_joules"], 0.0)
+
+
+class TestDataLoaders(unittest.TestCase):
+    def test_nq_deterministic_seed_and_stable_ids(self):
+        import random
+        import src.data.nq as nq_mod
+
+        class _FakeHFDataset:
+            def __init__(self, rows):
+                self.rows = list(rows)
+            def __len__(self):
+                return len(self.rows)
+            def __iter__(self):
+                return iter(self.rows)
+            def add_column(self, name, vals):
+                return _FakeHFDataset([{**r, name: v} for r, v in zip(self.rows, vals)])
+            def select(self, rng):
+                return _FakeHFDataset([self.rows[i] for i in rng])
+            def shuffle(self, seed=None):
+                rows = list(self.rows)
+                r = random.Random(seed)
+                r.shuffle(rows)
+                return _FakeHFDataset(rows)
+
+        fake_rows = [{"question": f"Q{i}", "answer": [f"A{i}"]} for i in range(10)]
+        with mock.patch.object(nq_mod, "load_dataset", return_value=_FakeHFDataset(fake_rows)):
+            streamer = nq_mod.NQStreamer(split="validation", limit=50)  # limit > len safely clamped
+            run1 = list(streamer.stream(shuffle=True, seed=42))
+            run2 = list(streamer.stream(shuffle=True, seed=42))
+            self.assertEqual(run1, run2)
+            for item in run1:
+                q_num = item["question"][1:]
+                self.assertEqual(item["id"], f"nq_validation_{q_num}")
+
+    def test_musique_and_twowiki_accept_seed_via_mixed_streamer(self):
+        import src.data.musique as m_mod
+        import src.data.twowiki as t_mod
+        from src.data.loader import MixedStreamer
+
+        class _FakeHFDataset:
+            def __init__(self, rows):
+                self.rows = list(rows)
+            def __len__(self):
+                return len(self.rows)
+            def __iter__(self):
+                return iter(self.rows)
+            def select(self, rng):
+                return _FakeHFDataset([self.rows[i] for i in rng])
+            def shuffle(self, seed=None):
+                return _FakeHFDataset(list(reversed(self.rows)))
+
+        m_rows = [{"id": "m1", "question": "MQ1", "answer": "MA1"}]
+        t_rows = [{"_id": "t1", "question": "TQ1", "answer": "TA1"}]
+        with mock.patch.object(m_mod, "load_dataset", return_value=_FakeHFDataset(m_rows)), \
+             mock.patch.object(t_mod, "load_dataset", return_value=_FakeHFDataset(t_rows)):
+            ms = MixedStreamer(dataset_names=["musique", "twowiki"], limit=5, shuffle=True, seed=42)
+            out = list(ms.stream())
+            self.assertEqual(len(out), 2)
+            self.assertEqual({x["dataset"] for x in out}, {"musique", "twowiki"})
+
+
+class TestOracleSearch(unittest.TestCase):
+    def test_decompose_once_and_best_cost(self):
+        from src.agent import actions, workers
+        from src.env.retriever import EphemeralRetriever
+        from src.env.state import create_initial_state
+        from src.oracle.search import OracleSearch
+
+        retriever = EphemeralRetriever(["Paris: Capital of France."])
+        search = OracleSearch(retriever)
+        state = create_initial_state("What is the capital of France?")
+
+        # After a non-decompose step, decompose should still be allowed when decompose_once=True
+        state_after_ret = dict(state)
+        state_after_ret["history"] = [{"action_id": actions.ACTION_RET_KEY}]
+        self.assertIn(actions.ACTION_DEC_LLM, search.get_valid_actions(state_after_ret))
+
+        # After a decompose step, decompose should be disallowed when decompose_once=True
+        state_after_dec = dict(state)
+        state_after_dec["history"] = [{"action_id": actions.ACTION_DEC_LLM}]
+        self.assertNotIn(actions.ACTION_DEC_LLM, search.get_valid_actions(state_after_dec))
+
+        # Solving populates best_cost
+        with mock.patch.object(workers, "generate_answer", return_value=("Paris", {"input_size": 5, "output_size": 1})):
+            sol, debug = search.solve(state, "Paris", max_depth=1)
+        self.assertIsNotNone(sol)
+        self.assertTrue(debug["solved"])
+        self.assertIsNotNone(debug["best_cost"])
+        self.assertGreater(debug["best_cost"], 0.0)
+
+
+class TestPipelineScripts(unittest.TestCase):
+    def test_corpus_tsv_skips_header(self):
+        mod = _load_script_module("scripts/00_build_corpus.py", "build_corpus_mod")
+        with tempfile.TemporaryDirectory() as tmp:
+            gz_path = Path(tmp) / "psgs.tsv.gz"
+            with gzip.open(gz_path, "wt", encoding="utf-8") as f:
+                f.write("id\ttext\ttitle\n")
+                f.write("1\tParis is the capital.\tFrance\n")
+                f.write("2\tRome is the capital.\tItaly\n")
+            docs = list(mod.stream_squad_wiki_tsv(str(gz_path)))
+            self.assertEqual(docs, ["France: Paris is the capital.", "Italy: Rome is the capital."])
+
+    def test_sft_collator_masks_up_to_last_action_template(self):
+        mod = _load_script_module("scripts/03_train_sft.py", "train_sft_mod")
+
+        class _ToyTokenizer:
+            def __init__(self):
+                self.vocab = {"History": 1, "Action:": 2, "RET": 3, "Docs": 4, "1": 5, "<eos>": 6}
+            def encode(self, text, add_special_tokens=False):
+                if "Action:" in text:
+                    return [2]
+                return [self.vocab.get(text, 99)]
+
+        collator = mod.CompletionOnlyCollator(tokenizer=_ToyTokenizer(), response_template="Action:")
+        # Sequence contains two "Action:" tokens: index 1 (inside history) and index 4 (final target prompt)
+        seq = [1, 2, 3, 4, 2, 5, 6]
+        out = collator.torch_call([{"input_ids": seq}])
+        masked = out["labels"][0]
+        masked_list = masked.data if hasattr(masked, "data") else masked.tolist()
+        self.assertEqual(masked_list, [-100, -100, -100, -100, -100, 5, 6])
+
+    def test_grpo_sweep_yaml_matches_cli_and_greedy_argmax(self):
+        grpo_mod = _load_script_module("scripts/05_train_grpo.py", "train_grpo_mod")
+
+        # 1. Verify every parameter in grpo_sweep.yaml is declared in 05_train_grpo.py's ArgumentParser
+        with open(REPO_ROOT / "grpo_sweep.yaml", "r", encoding="utf-8") as f:
+            sweep_cfg = yaml.safe_load(f)
+        src_text = (REPO_ROOT / "scripts/05_train_grpo.py").read_text(encoding="utf-8")
+        tree = ast.parse(src_text)
+        cli_flags = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        cli_flags.add(arg.value)
+        for param in sweep_cfg["parameters"]:
+            self.assertIn(f"--{param}", cli_flags, f"grpo_sweep.yaml param --{param} missing from 05_train_grpo.py")
+
+        # 2. Verify Bellman causal returns strip sunk energy
+        traj = [{"step_joules": 300.0}, {"step_joules": 500.0}]
+        returns = grpo_mod.compute_causal_returns(traj, root_reward=0.92, is_correct=True, joule_lambda=1e-4)
+        self.assertAlmostEqual(returns[0], 1.0 - 1e-4 * 800.0)
+        self.assertAlmostEqual(returns[1], 1.0 - 1e-4 * 500.0)
+
+        # 3. Verify greedy sample_action at temperature=0.0 uses argmax (not multinomial)
+        import torch
+
+        class _ToyTokenizer:
+            def __call__(self, prompt, return_tensors="pt"):
+                return types.SimpleNamespace(to=lambda device: {"input_ids": [1]})
+            def encode(self, s, add_special_tokens=False):
+                return [int(s)]
+
+        class _ToyModel:
+            def __call__(self, **inputs):
+                # 9-token vocab where action 3 has the highest logit
+                row = torch.tensor([0.1, 0.2, 0.3, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                class _Logits:
+                    def __getitem__(self, idx):
+                        return row
+                return types.SimpleNamespace(logits=_Logits())
+
+        grpo_mod._ACTION_TOKEN_TENSOR = None
+        valid_mask = torch.tensor([True] * 9, dtype=torch.bool)
+        act_id, tok_id, _ = grpo_mod.sample_action(
+            _ToyModel(), _ToyTokenizer(), "prompt", "cpu", valid_mask, temperature=0.0
+        )
+        self.assertEqual(act_id, 3)
+        self.assertEqual(tok_id, 3)
+
+    def test_eval_checkpoints_metrics_and_optional_checkpoints(self):
+        eval_mod = _load_script_module("scripts/06_eval_checkpoints.py", "eval_ckpt_mod")
+        self.assertEqual(eval_mod.compute_em("The Paris!", "paris"), 1.0)
+        self.assertAlmostEqual(eval_mod.compute_f1("New York City", "New York"), 0.8)
+        self.assertTrue(eval_mod.is_abstention("No relevant information found."))
+        self.assertFalse(eval_mod.is_abstention("Paris"))
+
+
+if __name__ == "__main__":
+    unittest.main()

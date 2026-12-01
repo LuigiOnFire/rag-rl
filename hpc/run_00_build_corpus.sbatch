@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=00_build_corpus
 #SBATCH --nodes=1
-#SBATCH --partition=l40
+#SBATCH --partition=l40s
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=128G

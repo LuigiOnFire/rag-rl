@@ -59,19 +59,24 @@ class CompletionOnlyCollator(DataCollatorForLanguageModeling):
         labels = batch["labels"].clone()
 
         for i in range(len(examples)):
+            # Find the LAST occurrence of the response template across all variants.
+            # Scanning left-to-right and stopping at the first match would hit earlier
+            # "Action:" entries inside the prompt's History block instead of the target completion.
             found_idx = -1
-            
-            # Scan for any valid representation of the response prefix
+            seq_len = len(labels[i])
+
             for target_tokens in self.target_token_variants:
                 target_len = len(target_tokens)
+                if target_len == 0 or target_len > seq_len:
+                    continue
                 target_t = torch.tensor(target_tokens, device=labels.device)
-                
-                for idx in range(len(labels[i]) - target_len + 1):
+
+                for idx in range(seq_len - target_len, -1, -1):
                     if torch.all(labels[i][idx : idx + target_len] == target_t):
-                        found_idx = idx + target_len
+                        candidate_end = idx + target_len
+                        if candidate_end > found_idx:
+                            found_idx = candidate_end
                         break
-                if found_idx != -1:
-                    break
 
             if found_idx != -1:
                 labels[i][:found_idx] = -100
