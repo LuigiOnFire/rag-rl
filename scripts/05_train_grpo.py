@@ -266,7 +266,7 @@ def sample_action(
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
     with torch.no_grad():
-        logits = model(**inputs).logits[0, -1, :]
+        logits = model(**inputs, logits_to_keep=1).logits[0, -1, :]
         action_tokens = get_action_token_tensor(tokenizer, logits.device)
         action_logits = logits[action_tokens].float()  # Shape: [9]
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
@@ -374,7 +374,7 @@ def rollout_batch_parallel(
 
             # 1. Single batched forward pass on L40S for all active rollouts
             with torch.no_grad():
-                logits = model(**inputs).logits[:, -1, :]  # Left-padded: final token is next-token position
+                logits = model(**inputs, logits_to_keep=1).logits[:, -1, :]  # Left-padded: final token is next-token position
                 action_tokens = get_action_token_tensor(tokenizer, device)
                 action_logits = logits[:, action_tokens].float()
                 action_logits = action_logits.masked_fill(~masks, -1e9)
@@ -492,7 +492,7 @@ def grpo_loss(
             model.set_adapter("reference")
             model.eval()
             with torch.no_grad():
-                ref_out = model(**inputs).logits[0, -1, :]
+                ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
                 action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
                 ref_logits = ref_out[action_tokens].float()
                 ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
@@ -501,7 +501,7 @@ def grpo_loss(
             # 2. Active Model Log-probs (Trainable Policy)
             model.set_adapter("active_rl")
             model.train()
-            active_out = model(**inputs).logits[0, -1, :]
+            active_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
             active_logits = active_out[action_tokens].float()
             active_logits = active_logits.masked_fill(~valid_mask, -1e9)
             active_log_probs = F.log_softmax(active_logits, dim=-1)

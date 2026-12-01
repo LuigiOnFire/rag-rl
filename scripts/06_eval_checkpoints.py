@@ -180,7 +180,7 @@ def greedy_action(
 ) -> int:
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
     with torch.no_grad():
-        logits = model(**inputs).logits[0, -1, :]
+        logits = model(**inputs, logits_to_keep=1).logits[0, -1, :]
         action_tokens = get_action_token_tensor(tokenizer, logits.device)
         action_logits = logits[action_tokens].float()
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
