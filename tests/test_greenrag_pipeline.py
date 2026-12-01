@@ -479,8 +479,13 @@ class TestPipelineScripts(unittest.TestCase):
                         cli_flags.add(arg.value)
         for param in sweep_cfg["parameters"]:
             self.assertIn(f"--{param}", cli_flags, f"grpo_sweep.yaml param --{param} missing from 05_train_grpo.py")
-        for expected_flag in ("--from_base", "--tb_dir", "--no_tb", "--save_every", "--eval_every"):
+        for expected_flag in ("--tb_dir", "--no_tb", "--save_every", "--eval_every"):
             self.assertIn(expected_flag, cli_flags, f"Expected CLI flag {expected_flag} missing from 05_train_grpo.py")
+
+        # Verify standalone GRPO-Zero script parses cleanly and has TensorBoard flags without SFT dependency
+        zero_text = (REPO_ROOT / "scripts/05b_train_grpo_zero.py").read_text(encoding="utf-8")
+        self.assertNotIn("SFT_MODEL_PATH", zero_text)
+        ast.parse(zero_text)
 
         # 2. Verify Bellman causal returns strip sunk energy
         traj = [{"step_joules": 300.0}, {"step_joules": 500.0}]

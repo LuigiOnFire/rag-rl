@@ -17,12 +17,11 @@ export LLM_MODEL="${LLM_MODEL:-llama3.1:latest}"
 # while workers.py uses Ollama's default 1B SLM.
 unset SLM_MODEL || true
 
-RUN_NAME="${RUN_NAME:-greenrag-grpo-from-base}"
+RUN_NAME="${RUN_NAME:-greenrag-grpo-zero}"
 OUTPUT_DIR="${OUTPUT_DIR:-models/${RUN_NAME}}"
 TB_DIR="${TB_DIR:-runs/${RUN_NAME}}"
 
-.venv/bin/python -u scripts/05_train_grpo.py \
-  --from_base \
+.venv/bin/python -u scripts/05b_train_grpo_zero.py \
   --run_name "$RUN_NAME" \
   --output_dir "$OUTPUT_DIR" \
   --tb_dir "$TB_DIR" \

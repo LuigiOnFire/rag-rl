@@ -20,7 +20,7 @@ from torch.optim.lr_scheduler import LambdaLR
 import wandb
 
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import PeftModel
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -436,7 +436,6 @@ def grpo_loss(
     kl_coef: float = 0.04,
     clip_eps: float = CLIP_EPS,
     no_force_trajectory: bool = False,
-    from_base: bool = False,
 ) -> Tuple[float, float]:
     step_advantages, all_passed = compute_step_advantages(
         trajectories=trajectories,
@@ -494,23 +493,15 @@ def grpo_loss(
             valid_mask = step_data["valid_mask"].to(device)
             inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
-            # 1. Reference Model Log-probs (Frozen base model when --from_base, else frozen SFT adapter)
+            # 1. Reference Model Log-probs (Frozen SFT)
+            model.set_adapter("reference")
             model.eval()
-            if from_base:
-                with model.disable_adapter(), torch.no_grad():
-                    ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-                    action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
-                    ref_logits = ref_out[action_tokens].float()
-                    ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
-                    ref_log_probs = F.log_softmax(ref_logits, dim=-1)
-            else:
-                model.set_adapter("reference")
-                with torch.no_grad():
-                    ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-                    action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
-                    ref_logits = ref_out[action_tokens].float()
-                    ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
-                    ref_log_probs = F.log_softmax(ref_logits, dim=-1)
+            with torch.no_grad():
+                ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
+                action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
+                ref_logits = ref_out[action_tokens].float()
+                ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
+                ref_log_probs = F.log_softmax(ref_logits, dim=-1)
 
             # 2. Active Model Log-probs (Trainable Policy)
             model.set_adapter("active_rl")
@@ -564,15 +555,6 @@ def main():
     parser.add_argument("--total_steps", type=int, default=2000, help="Total training steps")
     parser.add_argument("--save_every", type=int, default=SAVE_EVERY, help="Save checkpoint every N steps")
     parser.add_argument("--eval_every", type=int, default=EVAL_EVERY, help="Run validation eval every N steps")
-    parser.add_argument(
-        "--from_base",
-        "--from-base",
-        dest="from_base",
-        action="store_true",
-        help="Train GRPO directly from the base model with a fresh LoRA adapter (no SFT warm-start)",
-    )
-    parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank when --from_base is enabled")
-    parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha when --from_base is enabled")
     parser.add_argument("--tb_dir", "--tb-dir", dest="tb_dir", type=str, default=None, help="TensorBoard log directory (default: runs/<run_name>)")
     parser.add_argument("--no_tb", "--no-tb", dest="no_tb", action="store_true", help="Disable TensorBoard logging")
     parser.add_argument("--no_wandb", "--no-wandb", dest="no_wandb", action="store_true", help="Disable Weights & Biases logging")
@@ -607,8 +589,7 @@ def main():
         
         wandb.init(project=WANDB_PROJECT, name=args.run_name)
 
-    tokenizer_source = BASE_MODEL_ID if args.from_base else SFT_MODEL_PATH
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
+    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_PATH)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
@@ -621,38 +602,16 @@ def main():
     )
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    if args.from_base:
-        if args.resume_from:
-            active_adapter_path = args.resume_from
-            if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
-                active_adapter_path = os.path.join(active_adapter_path, "active_rl")
-            logger.info("Resuming --from_base active_rl adapter from: %s", active_adapter_path)
-            model = PeftModel.from_pretrained(
-                base_model, active_adapter_path, adapter_name="active_rl", is_trainable=True
-            )
-        else:
-            logger.info("Initializing fresh LoRA adapter on base model (direct GRPO without SFT)...")
-            peft_config = LoraConfig(
-                r=args.lora_r,
-                lora_alpha=args.lora_alpha,
-                lora_dropout=0.0,
-                bias="none",
-                task_type="CAUSAL_LM",
-                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-            )
-            model = get_peft_model(base_model, peft_config, adapter_name="active_rl")
-        tokenizer.save_pretrained(args.output_dir)
-    else:
-        logger.info("Setting up LoRA reference and active adapters from SFT: %s...", SFT_MODEL_PATH)
-        model = PeftModel.from_pretrained(
-            base_model, SFT_MODEL_PATH, adapter_name="reference", is_trainable=False
-        )
-        active_adapter_path = args.resume_from if args.resume_from else SFT_MODEL_PATH
-        if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
-            active_adapter_path = os.path.join(active_adapter_path, "active_rl")
-            
-        logger.info("Loading active_rl adapter from: %s", active_adapter_path)
-        model.load_adapter(active_adapter_path, adapter_name="active_rl", is_trainable=True)
+    logger.info("Setting up LoRA reference and active adapters from SFT: %s...", SFT_MODEL_PATH)
+    model = PeftModel.from_pretrained(
+        base_model, SFT_MODEL_PATH, adapter_name="reference", is_trainable=False
+    )
+    active_adapter_path = args.resume_from if args.resume_from else SFT_MODEL_PATH
+    if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
+        active_adapter_path = os.path.join(active_adapter_path, "active_rl")
+        
+    logger.info("Loading active_rl adapter from: %s", active_adapter_path)
+    model.load_adapter(active_adapter_path, adapter_name="active_rl", is_trainable=True)
 
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
@@ -808,7 +767,6 @@ def main():
                     kl_coef=args.kl_coef,
                     clip_eps=args.clip_eps,
                     no_force_trajectory=args.no_force_trajectory,
-                    from_base=args.from_base,
                 )
                 batch_scaled_loss += sample_scaled_loss
                 batch_mean_kl += sample_mean_kl
