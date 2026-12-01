@@ -445,10 +445,15 @@ class TestPipelineScripts(unittest.TestCase):
         class _ToyTokenizer:
             def __init__(self):
                 self.vocab = {"History": 1, "Action:": 2, "RET": 3, "Docs": 4, "1": 5, "<eos>": 6}
+                self.pad_token_id = 0
             def encode(self, text, add_special_tokens=False):
                 if "Action:" in text:
                     return [2]
                 return [self.vocab.get(text, 99)]
+            def pad(self, examples, return_tensors="pt", pad_to_multiple_of=None):
+                import torch
+                seqs = [e["input_ids"] if isinstance(e, dict) else e for e in examples]
+                return {"input_ids": torch.tensor(seqs, dtype=torch.long)}
 
         collator = mod.CompletionOnlyCollator(tokenizer=_ToyTokenizer(), response_template="Action:")
         # Sequence contains two "Action:" tokens: index 1 (inside history) and index 4 (final target prompt)

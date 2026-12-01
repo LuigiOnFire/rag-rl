@@ -28,7 +28,7 @@ class MusiqueStreamer(BaseStreamer):
         try:
             logger.info(f"Loading MuSiQue dataset split='{split}'...")
             # MuSiQue requires named config 'default' if we use dgslibisey/musique, or we default to the standard HF path.
-            self.dataset = load_dataset("dgslibisey/musique", "default", split=self.split, trust_remote_code=True, **kwargs)
+            self.dataset = load_dataset("dgslibisey/musique", "default", split=self.split, **kwargs)
             self.total_size: int = len(self.dataset) 
             
             if self.limit:

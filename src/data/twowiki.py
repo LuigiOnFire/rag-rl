@@ -29,9 +29,9 @@ class TwoWikiStreamer(BaseStreamer):
         try:
             logger.info(f"Loading 2Wiki dataset from {dataset_path} split='{split}'...")
             if dataset_name:
-                self.dataset = load_dataset(dataset_path, dataset_name, split=self.split, trust_remote_code=True, **kwargs)
+                self.dataset = load_dataset(dataset_path, dataset_name, split=self.split, **kwargs)
             else:
-                self.dataset = load_dataset(dataset_path, split=self.split, trust_remote_code=True, **kwargs)
+                self.dataset = load_dataset(dataset_path, split=self.split, **kwargs)
                 
             self.total_size: int = len(self.dataset) 
             

@@ -35,7 +35,7 @@ class HotpotQAStreamer(BaseStreamer):
         try:
             logger.info(f"Loading HotpotQA ({setting}) split='{split}'...")
             # We dynamically pass the setting here
-            self.dataset = load_dataset("hotpot_qa", self.setting, split=self.split, trust_remote_code=True) 
+            self.dataset = load_dataset("hotpotqa/hotpot_qa", self.setting, split=self.split) 
 
             if self.filter_ids:
                 self.dataset = self.dataset.filter(lambda x: x['id'] in self.filter_ids)

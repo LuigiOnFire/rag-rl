@@ -94,7 +94,7 @@ def main():
     # If the file hasn't been downloaded or fails, we will catch it and use HF.
     try:
         download_file(dump_url, dump_path)
-    except requests.exceptions.HTTPError as e:
+    except requests.exceptions.RequestException as e:
         print(f"Failed to download file: {e}")
         if args.corpus_type == "fullwiki":
             print("We will skip the direct tarball ingestion and proceed immediately with the HuggingFace dataset fallback.")
@@ -121,14 +121,21 @@ def main():
     except Exception as e:
         print(f"Error during streaming: {e}")
         if args.corpus_type == "fullwiki":
-            print("Fallback to HuggingFace dataset 'hotpot_qa' split...")
+            print("Fallback: extracting deduplicated Wikipedia abstracts from HuggingFace 'hotpotqa/hotpot_qa' (distractor train+validation)...")
             from datasets import load_dataset
-            ds = load_dataset("KomeijiForce/hotpotqa_wiki_abstract", split="train")
-            for row in tqdm(ds, desc="Extracting from HF"):
-                title = row.get("title", "")
-                sentences = row.get("text", [])
-                full_text = f"{title}: {' '.join(sentences)}"
-                documents.append(full_text)
+            seen = set()
+            for split_name in ("train", "validation"):
+                ds = load_dataset("hotpotqa/hotpot_qa", "distractor", split=split_name)
+                for row in tqdm(ds, desc=f"Extracting from HF ({split_name})"):
+                    ctx = row.get("context", {})
+                    titles = ctx.get("title", [])
+                    sentences_lists = ctx.get("sentences", [])
+                    for title, sentences in zip(titles, sentences_lists):
+                        body = " ".join(sentences) if isinstance(sentences, list) else str(sentences)
+                        full_text = f"{title}: {body}".strip()
+                        if full_text and full_text not in seen:
+                            seen.add(full_text)
+                            documents.append(full_text)
         else:
             raise
 
