@@ -27,6 +27,7 @@ models/
 old_models/
 old_data/
 wandb/
+runs/
 logs/
 /bin/
 /ollama_models/

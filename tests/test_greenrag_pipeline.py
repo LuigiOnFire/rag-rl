@@ -460,7 +460,7 @@ class TestPipelineScripts(unittest.TestCase):
         seq = [1, 2, 3, 4, 2, 5, 6]
         out = collator.torch_call([{"input_ids": seq}])
         masked = out["labels"][0]
-        masked_list = masked.data if hasattr(masked, "data") else masked.tolist()
+        masked_list = masked.tolist() if hasattr(masked, "tolist") else masked.data
         self.assertEqual(masked_list, [-100, -100, -100, -100, -100, 5, 6])
 
     def test_grpo_sweep_yaml_matches_cli_and_greedy_argmax(self):
@@ -479,6 +479,8 @@ class TestPipelineScripts(unittest.TestCase):
                         cli_flags.add(arg.value)
         for param in sweep_cfg["parameters"]:
             self.assertIn(f"--{param}", cli_flags, f"grpo_sweep.yaml param --{param} missing from 05_train_grpo.py")
+        for expected_flag in ("--from_base", "--tb_dir", "--no_tb", "--save_every", "--eval_every"):
+            self.assertIn(expected_flag, cli_flags, f"Expected CLI flag {expected_flag} missing from 05_train_grpo.py")
 
         # 2. Verify Bellman causal returns strip sunk energy
         traj = [{"step_joules": 300.0}, {"step_joules": 500.0}]

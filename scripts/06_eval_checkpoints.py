@@ -630,8 +630,10 @@ def main():
     target_datasets = args.datasets if args.datasets else [args.dataset]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Load Base Model + SFT Adapter ONCE across all datasets
-    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_PATH)
+    # Load Base Model (+ SFT Adapter if present & requested) ONCE across all datasets
+    has_sft = os.path.isdir(SFT_MODEL_PATH)
+    tokenizer_source = SFT_MODEL_PATH if (has_sft and not args.skip_sft) else BASE_MODEL_ID
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -642,9 +644,11 @@ def main():
         device_map="auto",
     )
 
-    model = PeftModel.from_pretrained(
-        base_model, SFT_MODEL_PATH, adapter_name="sft_base", is_trainable=False
-    )
+    model = None
+    if has_sft and not args.skip_sft:
+        model = PeftModel.from_pretrained(
+            base_model, SFT_MODEL_PATH, adapter_name="sft_base", is_trainable=False
+        )
 
     all_summaries: List[Dict[str, Any]] = []
     all_per_query: Dict[str, List[Dict[str, Any]]] = {}
@@ -735,7 +739,7 @@ def main():
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
 
             # 2. Evaluate SFT Baseline (Step 0)
-            if not args.skip_sft:
+            if not args.skip_sft and model is not None:
                 logger.info("=== [%s] Evaluating SFT Baseline (%s) ===", ds, SFT_MODEL_PATH)
                 res_sft, rec_sft = evaluate_policy(
                     dataset=ds,
@@ -766,7 +770,12 @@ def main():
                 label = "/".join(ckpt_path.strip("/").split("/")[-2:])
                 logger.info("=== [%s] Evaluating Checkpoint: %s ===", ds, label)
 
-                model.load_adapter(load_path, adapter_name=adapter_name, is_trainable=False)
+                if model is None:
+                    model = PeftModel.from_pretrained(
+                        base_model, load_path, adapter_name=adapter_name, is_trainable=False
+                    )
+                else:
+                    model.load_adapter(load_path, adapter_name=adapter_name, is_trainable=False)
                 res, rec = evaluate_policy(
                     dataset=ds,
                     label=label,
@@ -781,7 +790,8 @@ def main():
                 all_summaries.append(res)
                 all_per_query[f"{ds}::{label}"] = rec
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
-                model.delete_adapter(adapter_name)
+                if len(model.peft_config) > 1:
+                    model.delete_adapter(adapter_name)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
         finally:

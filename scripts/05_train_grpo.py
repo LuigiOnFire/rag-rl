@@ -20,7 +20,12 @@ from torch.optim.lr_scheduler import LambdaLR
 import wandb
 
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from peft import PeftModel
+from peft import LoraConfig, PeftModel, get_peft_model
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except Exception:
+    SummaryWriter = None
 
 sys.path.append(os.getcwd())
 
@@ -431,6 +436,7 @@ def grpo_loss(
     kl_coef: float = 0.04,
     clip_eps: float = CLIP_EPS,
     no_force_trajectory: bool = False,
+    from_base: bool = False,
 ) -> Tuple[float, float]:
     step_advantages, all_passed = compute_step_advantages(
         trajectories=trajectories,
@@ -488,15 +494,23 @@ def grpo_loss(
             valid_mask = step_data["valid_mask"].to(device)
             inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
-            # 1. Reference Model Log-probs (Frozen SFT)
-            model.set_adapter("reference")
+            # 1. Reference Model Log-probs (Frozen base model when --from_base, else frozen SFT adapter)
             model.eval()
-            with torch.no_grad():
-                ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-                action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
-                ref_logits = ref_out[action_tokens].float()
-                ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
-                ref_log_probs = F.log_softmax(ref_logits, dim=-1)
+            if from_base:
+                with model.disable_adapter(), torch.no_grad():
+                    ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
+                    action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
+                    ref_logits = ref_out[action_tokens].float()
+                    ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
+                    ref_log_probs = F.log_softmax(ref_logits, dim=-1)
+            else:
+                model.set_adapter("reference")
+                with torch.no_grad():
+                    ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
+                    action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
+                    ref_logits = ref_out[action_tokens].float()
+                    ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
+                    ref_log_probs = F.log_softmax(ref_logits, dim=-1)
 
             # 2. Active Model Log-probs (Trainable Policy)
             model.set_adapter("active_rl")
@@ -550,6 +564,17 @@ def main():
     parser.add_argument("--total_steps", type=int, default=2000, help="Total training steps")
     parser.add_argument("--save_every", type=int, default=SAVE_EVERY, help="Save checkpoint every N steps")
     parser.add_argument("--eval_every", type=int, default=EVAL_EVERY, help="Run validation eval every N steps")
+    parser.add_argument(
+        "--from_base",
+        "--from-base",
+        dest="from_base",
+        action="store_true",
+        help="Train GRPO directly from the base model with a fresh LoRA adapter (no SFT warm-start)",
+    )
+    parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank when --from_base is enabled")
+    parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha when --from_base is enabled")
+    parser.add_argument("--tb_dir", "--tb-dir", dest="tb_dir", type=str, default=None, help="TensorBoard log directory (default: runs/<run_name>)")
+    parser.add_argument("--no_tb", "--no-tb", dest="no_tb", action="store_true", help="Disable TensorBoard logging")
     parser.add_argument("--no_wandb", "--no-wandb", dest="no_wandb", action="store_true", help="Disable Weights & Biases logging")
     parser.add_argument(
         "--no-force-trajectory",
@@ -565,6 +590,16 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     os.makedirs(args.output_dir, exist_ok=True)
 
+    tb_writer = None
+    if not args.no_tb:
+        if SummaryWriter is not None:
+            tb_log_dir = args.tb_dir or os.path.join("runs", args.run_name)
+            os.makedirs(tb_log_dir, exist_ok=True)
+            tb_writer = SummaryWriter(log_dir=tb_log_dir)
+            logger.info("TensorBoard logging enabled at: %s", tb_log_dir)
+        else:
+            logger.warning("TensorBoard requested but torch.utils.tensorboard is unavailable.")
+
     if use_wandb:
         # Hide SLURM variables from wandb to stop 'scontrol' shell spam
         os.environ.pop("SLURM_JOBID", None)
@@ -572,7 +607,8 @@ def main():
         
         wandb.init(project=WANDB_PROJECT, name=args.run_name)
 
-    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_PATH)
+    tokenizer_source = BASE_MODEL_ID if args.from_base else SFT_MODEL_PATH
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
@@ -585,16 +621,38 @@ def main():
     )
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    logger.info("Setting up LoRA reference and active adapters...")
-    model = PeftModel.from_pretrained(
-        base_model, SFT_MODEL_PATH, adapter_name="reference", is_trainable=False
-    )
-    active_adapter_path = args.resume_from if args.resume_from else SFT_MODEL_PATH
-    if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
-        active_adapter_path = os.path.join(active_adapter_path, "active_rl")
-        
-    logger.info("Loading active_rl adapter from: %s", active_adapter_path)
-    model.load_adapter(active_adapter_path, adapter_name="active_rl", is_trainable=True)
+    if args.from_base:
+        if args.resume_from:
+            active_adapter_path = args.resume_from
+            if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
+                active_adapter_path = os.path.join(active_adapter_path, "active_rl")
+            logger.info("Resuming --from_base active_rl adapter from: %s", active_adapter_path)
+            model = PeftModel.from_pretrained(
+                base_model, active_adapter_path, adapter_name="active_rl", is_trainable=True
+            )
+        else:
+            logger.info("Initializing fresh LoRA adapter on base model (direct GRPO without SFT)...")
+            peft_config = LoraConfig(
+                r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=0.0,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            )
+            model = get_peft_model(base_model, peft_config, adapter_name="active_rl")
+        tokenizer.save_pretrained(args.output_dir)
+    else:
+        logger.info("Setting up LoRA reference and active adapters from SFT: %s...", SFT_MODEL_PATH)
+        model = PeftModel.from_pretrained(
+            base_model, SFT_MODEL_PATH, adapter_name="reference", is_trainable=False
+        )
+        active_adapter_path = args.resume_from if args.resume_from else SFT_MODEL_PATH
+        if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
+            active_adapter_path = os.path.join(active_adapter_path, "active_rl")
+            
+        logger.info("Loading active_rl adapter from: %s", active_adapter_path)
+        model.load_adapter(active_adapter_path, adapter_name="active_rl", is_trainable=True)
 
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
@@ -750,6 +808,7 @@ def main():
                     kl_coef=args.kl_coef,
                     clip_eps=args.clip_eps,
                     no_force_trajectory=args.no_force_trajectory,
+                    from_base=args.from_base,
                 )
                 batch_scaled_loss += sample_scaled_loss
                 batch_mean_kl += sample_mean_kl
@@ -768,26 +827,39 @@ def main():
             avg_loss = batch_scaled_loss / BATCH_SIZE
             avg_kl = batch_mean_kl / BATCH_SIZE
             safe_total_actions = max(1, total_actions)
+            mean_reward = float(np.mean(batch_rewards))
+            mean_acc = float(np.mean(batch_correct))
+            mean_joules = float(np.mean(batch_joules))
+            avg_steps = total_actions / max(1, len(batch_rewards))
+            current_lr = float(optimizer.param_groups[0]["lr"])
 
             logger.info(
-                "\nStep [%d/%d] | Mean Batch Reward: %.3f | Loss: %.4f | KL: %.4f",
-                step + 1, args.total_steps, np.mean(batch_rewards), avg_loss, avg_kl
+                "\nStep [%d/%d] | Mean Batch Reward: %.3f | Acc: %.2f | Mean J: %.1f | Loss: %.4f | KL: %.4f",
+                step + 1, args.total_steps, mean_reward, mean_acc, mean_joules, avg_loss, avg_kl
             )
 
+            step_metrics = {
+                "train/reward_mean": mean_reward,
+                "train/loss": avg_loss,
+                "train/kl": avg_kl,
+                "train/lr": current_lr,
+                "metrics/accuracy": mean_acc,
+                "metrics/mean_joules": mean_joules,
+                "metrics/avg_steps": avg_steps,
+                "tools/generate_pct": action_counts["generate"] / safe_total_actions,
+                "tools/keyword_pct": action_counts["keyword"] / safe_total_actions,
+                "tools/dense_pct": action_counts["dense"] / safe_total_actions,
+                "tools/decompose_pct": action_counts["decompose"] / safe_total_actions,
+                "tools/reason_pct": action_counts["reason"] / safe_total_actions,
+            }
+
             if use_wandb:
-                wandb.log({
-                    "train/reward_mean": np.mean(batch_rewards),
-                    "train/loss": avg_loss,
-                    "train/kl": avg_kl,
-                    "metrics/accuracy": np.mean(batch_correct),
-                    "metrics/mean_joules": np.mean(batch_joules),
-                    "tools/generate_pct": action_counts["generate"] / safe_total_actions,
-                    "tools/keyword_pct": action_counts["keyword"] / safe_total_actions,
-                    "tools/dense_pct": action_counts["dense"] / safe_total_actions,
-                    "tools/decompose_pct": action_counts["decompose"] / safe_total_actions,
-                    "tools/reason_pct": action_counts["reason"] / safe_total_actions,
-                    "step": step + 1,
-                })
+                wandb.log({**step_metrics, "step": step + 1})
+
+            if tb_writer is not None:
+                for tag, val in step_metrics.items():
+                    tb_writer.add_scalar(tag, val, step + 1)
+                tb_writer.flush()
 
             if (step + 1) % args.save_every == 0:
                 ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
@@ -798,6 +870,8 @@ def main():
                 logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
                 model.eval()
                 eval_accuracy = 0.0
+                eval_joules = []
+                eval_steps = []
 
                 for eval_sample in fixed_eval_samples:
                     logger.info(f"  [Eval] Q: {eval_sample['question'][:80]}")
@@ -820,19 +894,38 @@ def main():
                     )
 
                     eval_accuracy += float(is_correct)
+                    eval_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
+                    eval_steps.append(len(traj))
                     logger.info(f"  [Eval] Correct: {is_correct}")
 
                 if len(fixed_eval_samples) > 0:
                     mean_eval_acc = eval_accuracy / len(fixed_eval_samples)
-                    logger.info(f"  => Mean Evaluation Accuracy: {mean_eval_acc:.4f}")
+                    mean_eval_joules = float(np.mean(eval_joules))
+                    mean_eval_steps = float(np.mean(eval_steps))
+                    logger.info(
+                        "  => Mean Evaluation Accuracy: %.4f | Mean Joules: %.1f J | Avg Steps: %.2f",
+                        mean_eval_acc, mean_eval_joules, mean_eval_steps,
+                    )
                     if use_wandb:
-                        wandb.log({"eval/accuracy": mean_eval_acc, "step": step + 1})
+                        wandb.log({
+                            "eval/accuracy": mean_eval_acc,
+                            "eval/mean_joules": mean_eval_joules,
+                            "eval/avg_steps": mean_eval_steps,
+                            "step": step + 1,
+                        })
+                    if tb_writer is not None:
+                        tb_writer.add_scalar("eval/accuracy", mean_eval_acc, step + 1)
+                        tb_writer.add_scalar("eval/mean_joules", mean_eval_joules, step + 1)
+                        tb_writer.add_scalar("eval/avg_steps", mean_eval_steps, step + 1)
+                        tb_writer.flush()
                 
                 model.train()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 logger.info(f"{'='*60}")
     finally:
+        if tb_writer is not None:
+            tb_writer.close()
         engine.stop()
 
 if __name__ == "__main__":
