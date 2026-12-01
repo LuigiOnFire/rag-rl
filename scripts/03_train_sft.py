@@ -55,7 +55,13 @@ class CompletionOnlyCollator(DataCollatorForLanguageModeling):
         ]
 
     def torch_call(self, examples: List[Union[List[int], Any, Dict[str, Any]]]) -> Dict[str, Any]:
-        batch = super().torch_call(examples)
+        # trl>=1.x pre-populates an unpadded `labels` column; drop it before tokenizer.pad()
+        # so DataCollatorForLanguageModeling builds padded labels from input_ids cleanly.
+        clean_examples = [
+            {k: v for k, v in ex.items() if k != "labels"} if isinstance(ex, dict) else ex
+            for ex in examples
+        ]
+        batch = super().torch_call(clean_examples)
         labels = batch["labels"].clone()
 
         for i in range(len(examples)):
@@ -151,7 +157,7 @@ def main():
         learning_rate=2e-4,
         logging_steps=10,
         num_train_epochs=3,          # Calibrated 3-epoch pass
-        warmup_ratio=0.05,           # Reaches peak LR quickly
+        warmup_steps=0.05,           # Reaches peak LR quickly (float ratio supported in transformers>=5)
         lr_scheduler_type="cosine",
         optim="adamw_torch",         # Standard PyTorch AdamW for native BF16
         save_strategy="steps",

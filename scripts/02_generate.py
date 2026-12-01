@@ -4,6 +4,7 @@ import json
 import time
 import logging
 import random
+import argparse
 
 # Add project root to sys.path
 sys.path.append(os.getcwd())
@@ -18,6 +19,10 @@ from src.data.loader import MixedStreamer
 FORCE_DECOMP_RATE = 1
 
 def main():
+    parser = argparse.ArgumentParser(description="Generate golden Oracle trajectories for SFT.")
+    parser.add_argument("--limit", type=int, default=500, help="Number of HotpotQA samples to process.")
+    args = parser.parse_args()
+
     # Initialize Logging
     logging.basicConfig(
         level=logging.INFO,
@@ -58,7 +63,7 @@ def main():
     }
     
     # Passing limit=50 here gives an even mix; limit gives 50 samples per active dataset = 150 total.
-    streamer = MixedStreamer(dataset_names=active_datasets, limit=500, configs=dataset_configs)
+    streamer = MixedStreamer(dataset_names=active_datasets, limit=args.limit, configs=dataset_configs)
     
     print(f"Streaming {streamer.n_limit} of {streamer.total_available:,} available examples "
           f"from: {', '.join(active_datasets)}")
