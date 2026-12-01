@@ -5,8 +5,10 @@ with Live TensorBoard Logging
 
 import os
 import sys
+import json
 import time
 import copy
+import shutil
 import signal
 import logging
 import random
@@ -385,9 +387,12 @@ def rollout_batch_parallel(
                 action_logits = action_logits.masked_fill(~masks, -1e9)
                 log_probs = F.log_softmax(action_logits, dim=-1)
 
-                scaled = action_logits / max(temperature, 1e-4)
-                probs = torch.softmax(scaled, dim=-1)
-                sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                if temperature <= 0.0:
+                    sampled = torch.argmax(action_logits, dim=-1)
+                else:
+                    scaled = action_logits / max(temperature, 1e-4)
+                    probs = torch.softmax(scaled, dim=-1)
+                    sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
             # 2. Dispatch environment transitions (Ollama + retrieval) concurrently
             futures = {}
@@ -530,6 +535,36 @@ def grpo_loss(
 
     return total_loss / num_valid, total_kl / num_valid
 
+def save_adapter_checkpoint(
+    model,
+    dest_dir: str,
+    meta: Dict[str, Any],
+) -> None:
+    """Crash-safe replacement of an adapter checkpoint directory with metadata."""
+    abs_dest = os.path.abspath(dest_dir)
+    parent_dir = os.path.dirname(abs_dest)
+    base_name = os.path.basename(abs_dest)
+    os.makedirs(parent_dir, exist_ok=True)
+
+    tmp_dir = os.path.join(parent_dir, f".tmp_{base_name}_{os.getpid()}")
+    backup_dir = os.path.join(parent_dir, f".bak_{base_name}_{os.getpid()}")
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+    if os.path.exists(backup_dir):
+        shutil.rmtree(backup_dir)
+
+    os.makedirs(tmp_dir, exist_ok=True)
+    model.save_pretrained(tmp_dir, selected_adapters=["active_rl"])
+    with open(os.path.join(tmp_dir, "checkpoint_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+    if os.path.exists(abs_dest):
+        os.replace(abs_dest, backup_dir)
+    os.replace(tmp_dir, abs_dest)
+    if os.path.exists(backup_dir):
+        shutil.rmtree(backup_dir)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Direct GRPO Training from Base Model (No SFT)")
     parser.add_argument("--learning_rate", type=float, default=3.0e-6)
@@ -551,8 +586,14 @@ def main():
         help="Override retrieval corpus (defaults to squad_wiki for squad/nq-only runs, fullwiki otherwise)",
     )
     parser.add_argument("--total_steps", type=int, default=200, help="Total training steps")
-    parser.add_argument("--save_every", type=int, default=25, help="Save checkpoint every N steps")
+    parser.add_argument("--save_every", type=int, default=25, help="Save latest checkpoint every N steps")
     parser.add_argument("--eval_every", type=int, default=25, help="Run validation eval every N steps")
+    parser.add_argument("--eval_samples", type=int, default=EVAL_SAMPLES, help="Number of validation samples per eval")
+    parser.add_argument(
+        "--keep_all_checkpoints",
+        action="store_true",
+        help="Also retain every step_<N> checkpoint in addition to latest/ and best/",
+    )
     parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank")
     parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha")
     parser.add_argument("--tb_dir", "--tb-dir", dest="tb_dir", type=str, default=None, help="TensorBoard log directory (default: runs/<run_name>)")
@@ -670,7 +711,7 @@ def main():
             return next(data_iter)
 
     # Pre-load deterministic evaluation samples ONCE
-    logger.info("Pre-loading %d deterministic evaluation samples...", EVAL_SAMPLES)
+    logger.info("Pre-loading %d deterministic evaluation samples...", args.eval_samples)
     eval_streamer = MixedStreamer(
         dataset_names=["hotpot"],
         weights=[1.0],
@@ -680,11 +721,33 @@ def main():
     )
     eval_iter = eval_streamer.stream()
     fixed_eval_samples = []
-    for _ in range(EVAL_SAMPLES):
+    for _ in range(args.eval_samples):
         try:
             fixed_eval_samples.append(next(eval_iter))
         except StopIteration:
             break
+
+    best_eval_score: Optional[Tuple[float, float, float]] = None
+    best_meta_path = os.path.join(args.output_dir, "best", "checkpoint_meta.json")
+    if os.path.isfile(best_meta_path):
+        try:
+            with open(best_meta_path, "r", encoding="utf-8") as f:
+                prev_best = json.load(f)
+            if all(k in prev_best for k in ("eval_reward", "eval_accuracy", "eval_mean_joules")):
+                best_eval_score = (
+                    float(prev_best["eval_reward"]),
+                    float(prev_best["eval_accuracy"]),
+                    -float(prev_best["eval_mean_joules"]),
+                )
+                logger.info(
+                    "Loaded existing best checkpoint metadata (step=%s, reward=%.4f, acc=%.4f, joules=%.1f J)",
+                    prev_best.get("step"),
+                    prev_best["eval_reward"],
+                    prev_best["eval_accuracy"],
+                    prev_best["eval_mean_joules"],
+                )
+        except Exception as exc:
+            logger.warning("Could not load existing best checkpoint metadata: %s", exc)
 
     logger.info("Beginning GRPO training across %d steps...", args.total_steps)
     optimizer.zero_grad()
@@ -828,63 +891,120 @@ def main():
                 tb_writer.flush()
 
             if (step + 1) % args.save_every == 0:
-                ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
-                model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
-                logger.info("Saved checkpoint to %s", ckpt_path)
+                latest_path = os.path.join(args.output_dir, "latest")
+                save_adapter_checkpoint(
+                    model,
+                    latest_path,
+                    {
+                        "step": step + 1,
+                        "train_reward": mean_reward,
+                        "train_accuracy": mean_acc,
+                        "train_mean_joules": mean_joules,
+                        "joule_lambda": args.joule_lambda,
+                    },
+                )
+                logger.info("Saved latest checkpoint to %s (step %d)", latest_path, step + 1)
+                if args.keep_all_checkpoints:
+                    ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
+                    model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
+                    logger.info("Saved step checkpoint to %s", ckpt_path)
 
             if (step + 1) % args.eval_every == 0:
                 logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
                 model.eval()
+                eval_rewards = []
                 eval_accuracy = 0.0
                 eval_joules = []
                 eval_steps = []
 
-                for eval_sample in fixed_eval_samples:
-                    logger.info(f"  [Eval] Q: {eval_sample['question'][:80]}")
-                    init_state = create_initial_state(
-                        eval_sample["question"],
-                        eval_sample.get("answer", ""),
-                        dataset=eval_sample.get("dataset", "hotpot"),
+                eval_chunk_size = 8
+                for chunk_start in range(0, len(fixed_eval_samples), eval_chunk_size):
+                    chunk = fixed_eval_samples[chunk_start:chunk_start + eval_chunk_size]
+                    chunk_states = [
+                        create_initial_state(
+                            s["question"],
+                            s.get("answer", ""),
+                            dataset=s.get("dataset", "hotpot"),
+                        )
+                        for s in chunk
+                    ]
+                    chunk_trajs, chunk_final_states, chunk_format_valids = rollout_batch_parallel(
+                        model,
+                        tokenizer,
+                        engine,
+                        chunk_states,
+                        [None] * len(chunk_states),
+                        device,
+                        temperature=0.0,
+                        max_workers=len(chunk_states),
                     )
-                    
-                    traj, final_state, format_valid = rollout_one_trajectory(
-                        model, tokenizer, engine, init_state, device, temperature=0.0
-                    )
-                    
-                    _, is_correct = compute_reward(
-                        final_state, 
-                        eval_sample["answer"], 
-                        eval_sample["question"], 
-                        format_valid, 
-                        joule_lambda=args.joule_lambda
-                    )
-
-                    eval_accuracy += float(is_correct)
-                    eval_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
-                    eval_steps.append(len(traj))
-                    logger.info(f"  [Eval] Correct: {is_correct}")
+                    for eval_sample, traj, final_state, format_valid in zip(
+                        chunk, chunk_trajs, chunk_final_states, chunk_format_valids
+                    ):
+                        eval_r, is_correct = compute_reward(
+                            final_state,
+                            eval_sample["answer"],
+                            eval_sample["question"],
+                            format_valid,
+                            joule_lambda=args.joule_lambda,
+                        )
+                        eval_rewards.append(eval_r)
+                        eval_accuracy += float(is_correct)
+                        eval_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
+                        eval_steps.append(len(traj))
+                        logger.info(
+                            "  [Eval] Q: %s | Correct: %s | Reward: %.3f",
+                            eval_sample["question"][:60],
+                            is_correct,
+                            eval_r,
+                        )
 
                 if len(fixed_eval_samples) > 0:
+                    mean_eval_reward = float(np.mean(eval_rewards))
                     mean_eval_acc = eval_accuracy / len(fixed_eval_samples)
                     mean_eval_joules = float(np.mean(eval_joules))
                     mean_eval_steps = float(np.mean(eval_steps))
                     logger.info(
-                        "  => Mean Evaluation Accuracy: %.4f | Mean Joules: %.1f J | Avg Steps: %.2f",
-                        mean_eval_acc, mean_eval_joules, mean_eval_steps,
+                        "  => Mean Eval Reward: %.4f | Acc: %.4f | Mean Joules: %.1f J | Avg Steps: %.2f",
+                        mean_eval_reward, mean_eval_acc, mean_eval_joules, mean_eval_steps,
                     )
                     if use_wandb:
                         wandb.log({
+                            "eval/reward_mean": mean_eval_reward,
                             "eval/accuracy": mean_eval_acc,
                             "eval/mean_joules": mean_eval_joules,
                             "eval/avg_steps": mean_eval_steps,
                             "step": step + 1,
                         })
                     if tb_writer is not None:
+                        tb_writer.add_scalar("eval/reward_mean", mean_eval_reward, step + 1)
                         tb_writer.add_scalar("eval/accuracy", mean_eval_acc, step + 1)
                         tb_writer.add_scalar("eval/mean_joules", mean_eval_joules, step + 1)
                         tb_writer.add_scalar("eval/avg_steps", mean_eval_steps, step + 1)
                         tb_writer.flush()
-                
+
+                    eval_score = (mean_eval_reward, mean_eval_acc, -mean_eval_joules)
+                    if best_eval_score is None or eval_score > best_eval_score:
+                        best_eval_score = eval_score
+                        best_path = os.path.join(args.output_dir, "best")
+                        save_adapter_checkpoint(
+                            model,
+                            best_path,
+                            {
+                                "step": step + 1,
+                                "eval_reward": mean_eval_reward,
+                                "eval_accuracy": mean_eval_acc,
+                                "eval_mean_joules": mean_eval_joules,
+                                "eval_avg_steps": mean_eval_steps,
+                                "eval_samples": len(fixed_eval_samples),
+                                "joule_lambda": args.joule_lambda,
+                            },
+                        )
+                        logger.info(
+                            "  => New best checkpoint saved to %s (step=%d, reward=%.4f, acc=%.4f, joules=%.1f J)",
+                            best_path, step + 1, mean_eval_reward, mean_eval_acc, mean_eval_joules,
+                        )
+
                 model.train()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
