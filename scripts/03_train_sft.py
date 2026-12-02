@@ -32,9 +32,10 @@ RUN_LOGS_DIR = "data/trajectories"
 OUTPUT_DIR = "models/green-rag-sft-v1"
 
 COMPLEX_ACTION_IDS = {
+    actions.ACTION_RSN_SLM,
+    actions.ACTION_RSN_LLM,
     actions.ACTION_DEC_LLM,
     actions.ACTION_DEC_RSN,
-    actions.ACTION_RSN_LLM,
 }
 COMPLEX_ACTION_MULTIPLIER = 2.0  # Normalized down from 4.0 to prevent overfitting
 DATASET_SEED = 42
@@ -171,7 +172,7 @@ def main():
     )
     parser.add_argument("--output-dir", default=OUTPUT_DIR, help="Output directory for SFT LoRA adapter.")
     parser.add_argument("--max-length", type=int, default=4096, help="Max token sequence length (default: 4096).")
-    parser.add_argument("--epochs", type=int, default=3, help="Number of SFT epochs (default: 3).")
+    parser.add_argument("--epochs", type=int, default=2, help="Number of SFT epochs (default: 2).")
     parser.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (default: 4).")
     parser.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (default: 4).")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="SFT learning rate (default: 2e-4).")

@@ -22,8 +22,8 @@ if [ ! -f ~/.env ]; then
     cat <<'EOF' > ~/.env
 # Thrifty RAG Configuration
 DIRECTOR_MODEL=Qwen/Qwen2.5-3B-Instruct
-LLM_MODEL=llama3:8b
-SLM_MODEL=hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest
+LLM_MODEL=qwen2.5:32b
+SLM_MODEL=qwen2.5:3b
 HF_TOKEN=put_your_token_here
 WANDB_API_KEY=
 EOF

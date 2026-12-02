@@ -13,8 +13,8 @@ set -euo pipefail
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export DIRECTOR_MODEL="${DIRECTOR_MODEL:-Qwen/Qwen2.5-3B-Instruct}"
-export LLM_MODEL="${LLM_MODEL:-llama3:8b}"
-export SLM_MODEL="${SLM_MODEL:-hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest}"
+export LLM_MODEL="${LLM_MODEL:-qwen2.5:32b}"
+export SLM_MODEL="${SLM_MODEL:-qwen2.5:3b}"
 
 RUN_NAME="${RUN_NAME:-thrifty-rag-grpo-zero}"
 OUTPUT_DIR="${OUTPUT_DIR:-models/${RUN_NAME}}"

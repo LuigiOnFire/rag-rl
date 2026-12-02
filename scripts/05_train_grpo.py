@@ -474,7 +474,7 @@ def grpo_loss(
     no_force_trajectory: bool = True,
     uniform_returns: bool = False,
     no_kl_decoupling: bool = False,
-) -> Tuple[float, float]:
+) -> Tuple[float, float, bool]:
     step_advantages, all_passed = compute_step_advantages(
         trajectories=trajectories,
         rewards=rewards,
@@ -484,17 +484,18 @@ def grpo_loss(
         uniform_returns=uniform_returns,
     )
     if step_advantages is None:
-        return 0.0, 0.0
+        return 0.0, 0.0, False
 
     # Conditionally decouple SFT KL tether on all-pass batches (unless ablated via --no-kl-decoupling)
     effective_kl_coef = 0.0 if (all_passed and not no_kl_decoupling) else kl_coef
 
     num_valid = sum(1 for t in trajectories if len(t) > 0)
     if num_valid == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, False
 
     total_loss = 0.0
     total_kl = 0.0
+    had_backward = False
 
     for traj, step_advs, raw_r, is_corr in zip(
         trajectories, step_advantages, rewards, correct_flags
@@ -565,11 +566,12 @@ def grpo_loss(
 
             step_loss = (pg_loss + kl_loss) * (1.0 / (traj_norm * num_valid * batch_scale))
             step_loss.backward()
+            had_backward = True
 
             total_loss += (pg_loss.item() + kl_loss.item()) / len(traj)
             total_kl += kl.item() / len(traj)
 
-    return total_loss / num_valid, total_kl / num_valid
+    return total_loss / num_valid, total_kl / num_valid, had_backward
 
 def save_adapter_checkpoint(
     model,
@@ -622,25 +624,35 @@ def build_lr_scheduler(
     lr_schedule: str = "cosine",
     warmup_updates: Optional[int] = None,
     min_lr_ratio: float = 0.1,
+    min_lr: Optional[float] = None,
+    peak_lr: Optional[float] = None,
 ) -> LambdaLR:
-    """Linear warmup followed by cosine decay (or constant LR) indexed by optimizer updates."""
-    total_updates = max(1, total_steps // max(1, gradient_accum))
-    start_update = max(0, start_step // max(1, gradient_accum))
+    """
+    Linear warmup followed by cosine decay (or constant LR) indexed by optimizer updates
+    within the active stage (`total_steps - start_step`).
+    When `min_lr` and `peak_lr` are provided, `min_lr / peak_lr` overrides `min_lr_ratio`.
+    """
+    stage_steps = max(1, int(total_steps) - max(0, int(start_step)))
+    run_updates = max(1, stage_steps // max(1, int(gradient_accum)))
     warm = (
         max(0, int(warmup_updates))
         if warmup_updates is not None
-        else min(40, max(1, int(0.05 * total_updates)))
+        else min(40, max(1, int(0.05 * run_updates)))
     )
+    if min_lr is not None and peak_lr is not None and peak_lr > 0.0:
+        floor_ratio = min(1.0, max(0.0, float(min_lr) / float(peak_lr)))
+    else:
+        floor_ratio = min(1.0, max(0.0, float(min_lr_ratio)))
 
     def lr_lambda(update_idx: int) -> float:
-        cur = start_update + update_idx
+        cur = max(0, int(update_idx))
         if warm > 0 and cur < warm:
             return float(cur + 1) / float(warm)
-        if lr_schedule == "constant" or total_updates <= warm:
+        if lr_schedule == "constant" or run_updates <= warm:
             return 1.0
-        progress = min(1.0, max(0.0, float(cur - warm) / float(max(1, total_updates - warm))))
+        progress = min(1.0, max(0.0, float(cur - warm) / float(max(1, run_updates - warm))))
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return float(min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+        return float(floor_ratio + (1.0 - floor_ratio) * cosine)
 
     return LambdaLR(optimizer, lr_lambda=lr_lambda)
 
@@ -675,10 +687,11 @@ def build_training_engine(
 
 def main():
     parser = argparse.ArgumentParser(description="GRPO Training for Thrifty RAG (GreenRAG)")
-    parser.add_argument("--learning_rate", type=float, default=1.0e-6)
+    parser.add_argument("--learning_rate", type=float, default=1.5e-6, help="Peak learning rate after warmup (default: 1.5e-6)")
     parser.add_argument("--lr_schedule", choices=["cosine", "constant"], default="cosine", help="LR decay schedule after warmup (default: cosine)")
-    parser.add_argument("--warmup_updates", type=int, default=None, help="Linear warmup optimizer updates (default: auto 5%% capped at 40)")
-    parser.add_argument("--min_lr_ratio", type=float, default=0.1, help="Cosine decay floor fraction of peak LR (default: 0.1)")
+    parser.add_argument("--warmup_updates", type=int, default=12, help="Linear warmup optimizer updates (default: 12)")
+    parser.add_argument("--min_lr", type=float, default=5.0e-7, help="Absolute cosine decay floor LR (overrides --min_lr_ratio when set; default: 5.0e-7)")
+    parser.add_argument("--min_lr_ratio", type=float, default=0.1, help="Fallback cosine decay floor fraction of peak LR if --min_lr is None")
     parser.add_argument("--kl_coef", type=float, default=0.0015)
     parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="PPO clipping epsilon")
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
@@ -836,6 +849,8 @@ def main():
         lr_schedule=args.lr_schedule,
         warmup_updates=args.warmup_updates,
         min_lr_ratio=args.min_lr_ratio,
+        min_lr=args.min_lr,
+        peak_lr=args.learning_rate,
     )
 
     # 1. Initialize training data stream & per-dataset retrieval engines
@@ -909,6 +924,8 @@ def main():
 
     logger.info("Beginning GRPO training across %d steps...", args.total_steps)
     optimizer.zero_grad()
+    active_groups_in_window = 0
+    expected_groups_per_window = BATCH_SIZE * args.gradient_accum
 
     try:
         for step in range(args.start_step, args.total_steps):
@@ -990,16 +1007,18 @@ def main():
                     logger.info(f"  Gen {g}/{NUM_GENERATIONS} | Path: [{act_sequence}] | Reward: {r:.3f}")
 
                 batch_rewards.extend(rewards)
-                sample_scaled_loss, sample_mean_kl = grpo_loss(
+                sample_scaled_loss, sample_mean_kl, had_backward = grpo_loss(
                     model, tokenizer, trajectories, rewards, correct_flags,
                     args.joule_lambda, device,
-                    batch_scale=BATCH_SIZE * args.gradient_accum,
+                    batch_scale=expected_groups_per_window,
                     kl_coef=args.kl_coef,
                     clip_eps=args.clip_eps,
                     no_force_trajectory=args.no_force_trajectory,
                     uniform_returns=args.uniform_returns,
                     no_kl_decoupling=args.no_kl_decoupling,
                 )
+                if had_backward:
+                    active_groups_in_window += 1
                 batch_scaled_loss += sample_scaled_loss
                 batch_mean_kl += sample_mean_kl
 
@@ -1007,10 +1026,18 @@ def main():
                     torch.cuda.empty_cache()
 
             if (step + 1) % args.gradient_accum == 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
-                optimizer.step()
+                if active_groups_in_window > 0:
+                    # Compensate for zero-variance (all-fail) groups without blowing up variance
+                    if active_groups_in_window < expected_groups_per_window:
+                        grad_rescale = min(3.0, float(expected_groups_per_window) / float(active_groups_in_window))
+                        for p in model.parameters():
+                            if p.grad is not None:
+                                p.grad.mul_(grad_rescale)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+                    optimizer.step()
+                    warmup_scheduler.step()
                 optimizer.zero_grad()
-                warmup_scheduler.step()
+                active_groups_in_window = 0
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -1084,6 +1111,8 @@ def main():
                 eval_accuracy = 0.0
                 eval_joules = []
                 eval_steps = []
+                eval_multihop = 0
+                eval_ds_correct: Dict[str, List[float]] = {}
 
                 eval_chunk_size = 8
                 for chunk_start in range(0, len(fixed_eval_samples), eval_chunk_size):
@@ -1122,9 +1151,16 @@ def main():
                         eval_accuracy += float(is_correct)
                         eval_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
                         eval_steps.append(len(traj))
+                        ds_name = eval_sample.get("dataset", "hotpot")
+                        eval_ds_correct.setdefault(ds_name, []).append(float(is_correct))
+                        traj_aids = [t["action_id"] for t in traj]
+                        if len(traj_aids) > 2 or any(a in (_REASON_IDS | _DECOMPOSE_IDS) for a in traj_aids):
+                            eval_multihop += 1
                         logger.info(
-                            "  [Eval] Q: %s | Correct: %s | Reward: %.3f",
+                            "  [Eval][%s] Q: %s | Path: [%s] | Correct: %s | Reward: %.3f",
+                            ds_name,
                             eval_sample["question"][:60],
+                            " -> ".join(str(a) for a in traj_aids),
                             is_correct,
                             eval_r,
                         )
@@ -1134,23 +1170,34 @@ def main():
                     mean_eval_acc = eval_accuracy / len(fixed_eval_samples)
                     mean_eval_joules = float(np.mean(eval_joules))
                     mean_eval_steps = float(np.mean(eval_steps))
-                    logger.info(
-                        "  => Mean Eval Reward: %.4f | Acc: %.4f | Mean Joules: %.1f J | Avg Steps: %.2f",
-                        mean_eval_reward, mean_eval_acc, mean_eval_joules, mean_eval_steps,
+                    mean_eval_multihop = eval_multihop / len(fixed_eval_samples)
+                    ds_acc_summary = {
+                        f"eval/accuracy_{ds}": float(np.mean(vals))
+                        for ds, vals in sorted(eval_ds_correct.items())
+                        if vals
+                    }
+                    ds_acc_str = " | ".join(
+                        f"{ds}={100.0 * float(np.mean(vals)):.1f}%"
+                        for ds, vals in sorted(eval_ds_correct.items())
+                        if vals
                     )
+                    logger.info(
+                        "  => Mean Eval Reward: %.4f | Acc: %.4f (%s) | Mean Joules: %.1f J | Avg Steps: %.2f | Multi-Hop: %.1f%%",
+                        mean_eval_reward, mean_eval_acc, ds_acc_str, mean_eval_joules, mean_eval_steps, 100.0 * mean_eval_multihop,
+                    )
+                    eval_payload = {
+                        "eval/reward_mean": mean_eval_reward,
+                        "eval/accuracy": mean_eval_acc,
+                        "eval/mean_joules": mean_eval_joules,
+                        "eval/avg_steps": mean_eval_steps,
+                        "eval/multihop_pct": mean_eval_multihop,
+                        **ds_acc_summary,
+                    }
                     if use_wandb:
-                        wandb.log({
-                            "eval/reward_mean": mean_eval_reward,
-                            "eval/accuracy": mean_eval_acc,
-                            "eval/mean_joules": mean_eval_joules,
-                            "eval/avg_steps": mean_eval_steps,
-                            "step": step + 1,
-                        })
+                        wandb.log({**eval_payload, "step": step + 1})
                     if tb_writer is not None:
-                        tb_writer.add_scalar("eval/reward_mean", mean_eval_reward, step + 1)
-                        tb_writer.add_scalar("eval/accuracy", mean_eval_acc, step + 1)
-                        tb_writer.add_scalar("eval/mean_joules", mean_eval_joules, step + 1)
-                        tb_writer.add_scalar("eval/avg_steps", mean_eval_steps, step + 1)
+                        for tag, val in eval_payload.items():
+                            tb_writer.add_scalar(tag, val, step + 1)
                         tb_writer.flush()
 
                     eval_score = (mean_eval_reward, mean_eval_acc, -mean_eval_joules)

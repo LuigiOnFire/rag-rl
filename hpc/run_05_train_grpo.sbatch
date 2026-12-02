@@ -4,7 +4,7 @@
 #SBATCH --partition=l40s
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=128G
+#SBATCH --mem=200G
 #SBATCH --gres=gpu:1
 #SBATCH --time=48:00:00
 #SBATCH --output=logs/%j_05_train_grpo.out
@@ -32,18 +32,21 @@ export PYSERINI_CACHE="/scratch.hpc/$USER/.cache/pyserini"
 mkdir -p "$PYSERINI_CACHE"
 export APPTAINERENV_PYSERINI_CACHE="$PYSERINI_CACHE"
 
-# Default to clean Stage 1/2 Thrifty RAG baseline when no CLI args are provided
+# Default to Stage 1 HotpotQA Thrifty RAG run when no CLI args are provided
 if [ $# -eq 0 ]; then
     set -- \
-        --run_name thrifty-rag-grpo-clean \
-        --output_dir models/thrifty-rag-grpo-clean \
-        --datasets hotpot,squad,nq \
-        --joule_lambda 2.0e-5 \
-        --learning_rate 1.0e-6 \
+        --run_name thrifty-rag-grpo-p1-hotpot \
+        --output_dir models/thrifty-rag-grpo-p1-hotpot \
+        --datasets hotpot \
+        --joule_lambda 7.0e-6 \
+        --learning_rate 1.5e-6 \
+        --min_lr 5.0e-7 \
+        --warmup_updates 12 \
         --kl_coef 0.0015 \
         --gradient_accum 8 \
         --total_steps 1000 \
         --save_steps 500,750,1000 \
+        --force-trajectory \
         --seed 42
 fi
 

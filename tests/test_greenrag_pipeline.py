@@ -598,6 +598,22 @@ class TestPipelineScripts(unittest.TestCase):
         ok, _ = judge.judge("NYC", ["New York City", "NYC"], "Where is Central Park?")
         self.assertTrue(ok)
         self.assertIn([actions.ACTION_RET_KEY, actions.ACTION_GEN_LLM], WaterfallOracle.STRATEGIES)
+        # Single-hop and multi-hop IRCoT strategies should be present for post-retrieval recovery
+        self.assertIn(
+            [actions.ACTION_RET_KEY, actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM],
+            WaterfallOracle.STRATEGIES,
+        )
+        self.assertIn(
+            [
+                actions.ACTION_RET_KEY,
+                actions.ACTION_RSN_SLM,
+                actions.ACTION_RET_VEC,
+                actions.ACTION_RSN_SLM,
+                actions.ACTION_RET_KEY,
+                actions.ACTION_GEN_LLM,
+            ],
+            WaterfallOracle.STRATEGIES,
+        )
 
     def test_grpo_sweep_yaml_matches_cli_and_greedy_argmax(self):
         grpo_mod = _load_script_module("scripts/05_train_grpo.py", "train_grpo_mod")
@@ -617,7 +633,7 @@ class TestPipelineScripts(unittest.TestCase):
             self.assertIn(f"--{param}", cli_flags, f"grpo_sweep.yaml param --{param} missing from 05_train_grpo.py")
         for expected_flag in (
             "--tb_dir", "--no_tb", "--save_every", "--save_steps", "--eval_every",
-            "--seed", "--lr_schedule", "--use-action-mask", "--force-trajectory",
+            "--seed", "--lr_schedule", "--min_lr", "--use-action-mask", "--force-trajectory",
             "--uniform-returns", "--no-kl-decoupling",
         ):
             self.assertIn(expected_flag, cli_flags, f"Expected CLI flag {expected_flag} missing from 05_train_grpo.py")
@@ -654,7 +670,7 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertEqual(unmasked_list, [True] * 9)
         self.assertFalse(masked_list[8])  # ACTION_FAIL masked at step 0 under contingency mask
 
-        # 4. Verify cosine LR scheduler and save_steps parser
+        # 4. Verify cosine LR scheduler (including absolute --min_lr & Stage-2 per-stage warmup) and save_steps parser
         self.assertEqual(grpo_mod.parse_save_steps("500, 750,1000"), {500, 750, 1000})
         sched = grpo_mod.build_lr_scheduler(
             optimizer=None, total_steps=800, gradient_accum=8, start_step=0,
@@ -664,6 +680,16 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertAlmostEqual(fn(0), 0.1)
         self.assertAlmostEqual(fn(9), 1.0)
         self.assertAlmostEqual(fn(100), 0.1)
+
+        # Stage-2 curriculum (start_step=1000, total_steps=2000): 12-update warmup to 1.5e-6, cosine floor 5e-7
+        sched_p2 = grpo_mod.build_lr_scheduler(
+            optimizer=None, total_steps=2000, gradient_accum=8, start_step=1000,
+            lr_schedule="cosine", warmup_updates=12, min_lr=5.0e-7, peak_lr=1.5e-6,
+        )
+        fn_p2 = sched_p2.lr_lambda if not isinstance(sched_p2.lr_lambda, list) else sched_p2.lr_lambda[0]
+        self.assertAlmostEqual(fn_p2(0), 1.0 / 12.0)
+        self.assertAlmostEqual(fn_p2(11), 1.0)
+        self.assertAlmostEqual(fn_p2(125), 5.0e-7 / 1.5e-6)
 
         # 5. Verify greedy sample_action at temperature=0.0 uses argmax (not multinomial)
         import torch

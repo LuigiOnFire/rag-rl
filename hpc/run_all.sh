@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# NOTE: Steps 02-04 (Oracle SFT warm-start) and `--force-trajectory` in Step 05a are OPTIONAL.
+# - For SFT-free GRPO-Zero directly from base Qwen/Qwen2.5-3B-Instruct, skip 02-04 and run scripts/05b_train_grpo_zero.py.
+# - For pure organic exploration without forced decomposition in Stage 1, pass `--no-force-trajectory` to 05a.
+
 echo "Submitting Thrifty RAG Full Pipeline to Slurm..."
 mkdir -p logs data results
 
@@ -45,23 +49,58 @@ echo "Submitting 04_test_loop (waiting for $JOB03)..."
 JOB04=$(sbatch --parsable --dependency=afterok:$JOB03 hpc/run_04_test_loop.sbatch)
 echo "  test_loop  Job ID: $JOB04"
 
-# Step 05: Train Clean GRPO Policy (Bellman Causal Dr. GRPO)
-echo "Submitting 05_train_grpo (waiting for $JOB04)..."
-JOB05=$(sbatch --parsable --dependency=afterok:$JOB04 hpc/run_05_train_grpo.sbatch)
-echo "  train_grpo Job ID: $JOB05"
+# Step 05a (Stage 1): HotpotQA Multi-Hop Mastery (forced exploration + peak LR 1.5e-6 -> 5e-7)
+echo "Submitting 05a_train_grpo_p1_hotpot (waiting for $JOB04)..."
+JOB05_P1=$(sbatch --parsable --dependency=afterok:$JOB04 hpc/run_05_train_grpo.sbatch \
+    --run_name thrifty-rag-grpo-p1-hotpot \
+    --output_dir models/thrifty-rag-grpo-p1-hotpot \
+    --datasets hotpot \
+    --joule_lambda 7.0e-6 \
+    --learning_rate 1.5e-6 \
+    --min_lr 5.0e-7 \
+    --warmup_updates 12 \
+    --kl_coef 0.0015 \
+    --gradient_accum 8 \
+    --start_step 0 \
+    --total_steps 1000 \
+    --save_steps 500,750,1000 \
+    --force-trajectory \
+    --seed 42)
+echo "  grpo_p1    Job ID: $JOB05_P1"
 
-# Step 06: Evaluate Baselines, SFT, and GRPO Checkpoints with Live CodeCarbon
-echo "Submitting 06_eval_checkpoints (waiting for $JOB05)..."
-JOB06=$(sbatch --parsable --dependency=afterok:$JOB05 hpc/run_06_eval_checkpoints.sbatch \
+# Step 05b (Stage 2): Mixed-Dataset Transfer & Thrifty Calibration (organic 4-rollout sampling)
+echo "Submitting 05b_train_grpo_p2_mixed (waiting for $JOB05_P1)..."
+JOB05_P2=$(sbatch --parsable --dependency=afterok:$JOB05_P1 hpc/run_05_train_grpo.sbatch \
+    --run_name thrifty-rag-grpo-p2-mixed \
+    --output_dir models/thrifty-rag-grpo-p2-mixed \
+    --resume_from models/thrifty-rag-grpo-p1-hotpot/step_1000 \
+    --datasets hotpot,squad,nq \
+    --joule_lambda 7.0e-6 \
+    --learning_rate 1.5e-6 \
+    --min_lr 5.0e-7 \
+    --warmup_updates 12 \
+    --kl_coef 0.0015 \
+    --gradient_accum 8 \
+    --start_step 1000 \
+    --total_steps 2000 \
+    --save_steps 1500,1750,2000 \
+    --no-force-trajectory \
+    --seed 42)
+echo "  grpo_p2    Job ID: $JOB05_P2"
+
+# Step 06: Evaluate Baselines, SFT, and 2-Stage GRPO Checkpoints with Live CodeCarbon
+echo "Submitting 06_eval_checkpoints (waiting for $JOB05_P2)..."
+JOB06=$(sbatch --parsable --dependency=afterok:$JOB05_P2 hpc/run_06_eval_checkpoints.sbatch \
     --datasets hotpot squad nq \
     --num_samples 200 \
     --seed 42 \
-    --output_json results/eval_thrifty_rag_clean.json \
+    --output_json results/eval_thrifty_rag_2stage.json \
     --checkpoints \
-        models/thrifty-rag-grpo-clean/step_500 \
-        models/thrifty-rag-grpo-clean/step_750 \
-        models/thrifty-rag-grpo-clean/step_1000 \
-        models/thrifty-rag-grpo-clean/best)
+        models/thrifty-rag-grpo-p1-hotpot/step_1000 \
+        models/thrifty-rag-grpo-p2-mixed/step_1500 \
+        models/thrifty-rag-grpo-p2-mixed/step_1750 \
+        models/thrifty-rag-grpo-p2-mixed/step_2000 \
+        models/thrifty-rag-grpo-p2-mixed/best)
 echo "  eval       Job ID: $JOB06"
 
 echo "All pipeline jobs submitted! Monitor with: squeue -u $USER"

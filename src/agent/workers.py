@@ -10,9 +10,9 @@ import os
 trace_logger = logging.getLogger("LLM_TRACE")
 trace_logger.addHandler(logging.NullHandler())
 
-# Grab the variable, or provide a safe default just in case
-LLM_NAME = os.getenv("LLM_MODEL", "llama3:8b")
-SLM_NAME = os.getenv("SLM_MODEL", "hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:latest")
+# Grab the variable, or provide the active Qwen2.5 stack defaults
+LLM_NAME = os.getenv("LLM_MODEL", "qwen2.5:32b")
+SLM_NAME = os.getenv("SLM_MODEL", "qwen2.5:3b")
 
 class LLMWorker:
     def __init__(self, model_name: str):

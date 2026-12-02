@@ -28,7 +28,7 @@ _CONTEXT_ACTIONS = {
 class EnergyCalibrator:
     """
     Profiles per-action, per-dataset hardware energy (Joules), latency (s), and
-    effective power (W) via CodeCarbon over the active Llama + Lucene/FAISS HNSW stack.
+    effective power (W) via CodeCarbon over the active Qwen2.5 + Lucene/FAISS HNSW stack.
     Saves structured results to data/meta/cost_table.json consumed by src/env/cost_table.py.
     """
 

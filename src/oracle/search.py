@@ -477,13 +477,50 @@ class WaterfallOracle(OracleInterface):
         ],
 
         # -------------------------------------------------------------------------
-        # Route 4: SLM Reason -> Vector Search -> LLM (~2,396 J)
+        # Route 4: SLM Reason -> Vector Search -> LLM (~2,193 J)
         # Covers: ACTION_RSN_SLM (4)
         # -------------------------------------------------------------------------
         [
             actions.ACTION_RSN_SLM,
             actions.ACTION_RET_VEC, 
             actions.ACTION_GEN_LLM
+        ],
+
+        # -------------------------------------------------------------------------
+        # Route 4b: Single-Hop IRCoT (Keyword -> SLM Reason -> Vector -> LLM, ~2,732 J)
+        # Teaches post-retrieval reasoning recovery after initial keyword search
+        # -------------------------------------------------------------------------
+        [
+            actions.ACTION_RET_KEY,
+            actions.ACTION_RSN_SLM,
+            actions.ACTION_RET_VEC,
+            actions.ACTION_GEN_LLM,
+        ],
+
+        # -------------------------------------------------------------------------
+        # Route 4c: Multi-Hop IRCoT (Keyword -> SLM Reason -> Vector -> SLM Reason -> Keyword -> LLM, ~3,914 J)
+        # Interleaved multi-hop retrieve-reason chain without heavy decomposition
+        # -------------------------------------------------------------------------
+        [
+            actions.ACTION_RET_KEY,
+            actions.ACTION_RSN_SLM,
+            actions.ACTION_RET_VEC,
+            actions.ACTION_RSN_SLM,
+            actions.ACTION_RET_KEY,
+            actions.ACTION_GEN_LLM,
+        ],
+
+        # -------------------------------------------------------------------------
+        # Route 4d: Strategic Multi-Hop IRCoT (Keyword -> LLM Reason -> Vector -> SLM Reason -> Vector -> LLM, ~6,066 J)
+        # Deep bridge-entity reasoning + iterative dense hops before synthesis
+        # -------------------------------------------------------------------------
+        [
+            actions.ACTION_RET_KEY,
+            actions.ACTION_RSN_LLM,
+            actions.ACTION_RET_VEC,
+            actions.ACTION_RSN_SLM,
+            actions.ACTION_RET_VEC,
+            actions.ACTION_GEN_LLM,
         ],
 
         # -------------------------------------------------------------------------
