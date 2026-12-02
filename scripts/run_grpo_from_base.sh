@@ -19,19 +19,27 @@ export SLM_MODEL="${SLM_MODEL:-qwen2.5:3b}"
 RUN_NAME="${RUN_NAME:-thrifty-rag-grpo-zero}"
 OUTPUT_DIR="${OUTPUT_DIR:-models/${RUN_NAME}}"
 TB_DIR="${TB_DIR:-runs/${RUN_NAME}}"
+TOTAL_STEPS="${TOTAL_STEPS:-200}"
 
 .venv/bin/python -u scripts/05b_train_grpo_zero.py \
   --run_name "$RUN_NAME" \
   --output_dir "$OUTPUT_DIR" \
   --tb_dir "$TB_DIR" \
   --datasets hotpot \
-  --total_steps 200 \
+  --total_steps "$TOTAL_STEPS" \
   --save_every 25 \
   --eval_every 25 \
-  --joule_lambda 2.0e-5 \
-  --learning_rate 3.0e-6 \
+  --joule_lambda 7.0e-6 \
+  --learning_rate 5.0e-6 \
+  --min_lr 5.0e-7 \
   --kl_coef 0.001 \
-  --gradient_accum 4 \
+  --clip_eps 0.2 \
+  --temperature 1.0 \
+  --num_generations 4 \
+  --gradient_accum 8 \
+  --lora_r 16 \
+  --lora_alpha 32 \
+  --no-force-trajectory \
   --seed 42 \
   --no_wandb \
   "$@"
