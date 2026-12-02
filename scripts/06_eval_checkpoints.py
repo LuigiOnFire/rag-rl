@@ -204,12 +204,18 @@ def greedy_action(
     prompt: str,
     valid_mask: torch.Tensor,
     device: torch.device,
+    action_head: Optional[torch.nn.Module] = None,
 ) -> int:
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
     with torch.no_grad():
-        logits = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-        action_tokens = get_action_token_tensor(tokenizer, logits.device)
-        action_logits = logits[action_tokens].float()
+        if action_head is not None:
+            transformer = model.get_base_model().model
+            last_hidden = transformer(**inputs, use_cache=False).last_hidden_state[:, -1, :].float()
+            action_logits = action_head(last_hidden)[0]
+        else:
+            logits = model(**inputs, logits_to_keep=1).logits[0, -1, :]
+            action_tokens = get_action_token_tensor(tokenizer, logits.device)
+            action_logits = logits[action_tokens].float()
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
         action_idx = torch.argmax(action_logits).item()
     return int(action_idx)
@@ -222,8 +228,11 @@ def rollout_greedy(
     initial_state: GreenState,
     device: torch.device,
     use_action_mask: bool = False,
+    action_head: Optional[torch.nn.Module] = None,
 ) -> Tuple[List[int], GreenState, bool]:
     model.eval()
+    if action_head is not None:
+        action_head.eval()
     state = copy.deepcopy(initial_state)
     action_ids = []
     format_valid = False
@@ -231,7 +240,7 @@ def rollout_greedy(
     for _ in range(MAX_STEPS_PER_TRAJ):
         prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
         valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
-        action_id = greedy_action(model, tokenizer, prompt, valid_mask, device)
+        action_id = greedy_action(model, tokenizer, prompt, valid_mask, device, action_head=action_head)
         action_ids.append(action_id)
 
         try:
@@ -463,6 +472,7 @@ def evaluate_policy(
     fixed_policy_type: Optional[str] = None,
     ref_2_1_records: Optional[List[Dict[str, Any]]] = None,
     use_action_mask: bool = False,
+    action_head: Optional[torch.nn.Module] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
@@ -488,7 +498,8 @@ def evaluate_policy(
             )
         else:
             action_ids, final_state, format_valid = rollout_greedy(
-                model, tokenizer, engine, init_state, device, use_action_mask=use_action_mask
+                model, tokenizer, engine, init_state, device,
+                use_action_mask=use_action_mask, action_head=action_head
             )
         q_latency = time.perf_counter() - t_q0
 
@@ -970,6 +981,22 @@ def main():
                     )
                 else:
                     model.load_adapter(load_path, adapter_name=adapter_name, is_trainable=False)
+                ckpt_action_head = None
+                for head_candidate in (
+                    os.path.join(ckpt_path, "action_head.pt"),
+                    os.path.join(load_path, "action_head.pt"),
+                ):
+                    if os.path.isfile(head_candidate):
+                        ckpt_action_head = torch.nn.Linear(
+                            base_model.config.hidden_size, 9, bias=True, device=device, dtype=torch.float32
+                        )
+                        ckpt_action_head.load_state_dict(
+                            torch.load(head_candidate, map_location=device, weights_only=True)
+                        )
+                        ckpt_action_head.eval()
+                        logger.info("Loaded 9-action linear head from %s", head_candidate)
+                        break
+
                 res, rec = evaluate_policy(
                     dataset=ds,
                     label=label,
@@ -981,6 +1008,7 @@ def main():
                     tokenizer=tokenizer,
                     ref_2_1_records=ref_2_1_records,
                     use_action_mask=args.use_action_mask,
+                    action_head=ckpt_action_head,
                 )
                 all_summaries.append(res)
                 all_per_query[f"{ds}::{label}"] = rec

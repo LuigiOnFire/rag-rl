@@ -71,6 +71,44 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 _judge = SoftJudge()
 _ACTION_TOKEN_TENSOR = None
+ACTION_HEAD_FILENAME = "action_head.pt"
+
+def create_zero_action_head(hidden_size: int, device: torch.device) -> torch.nn.Linear:
+    """Zero-initialized 9-action linear head so Step 0 starts at exact uniform random selection."""
+    head = torch.nn.Linear(hidden_size, 9, bias=True, device=device, dtype=torch.float32)
+    torch.nn.init.zeros_(head.weight)
+    torch.nn.init.zeros_(head.bias)
+    return head
+
+
+def forward_action_logits(
+    model,
+    action_head: torch.nn.Linear,
+    inputs: Dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """Computes [B, 9] action logits from final hidden state via zero-init linear head."""
+    transformer = model.get_base_model().model
+    outputs = transformer(**inputs, use_cache=False)
+    last_hidden = outputs.last_hidden_state[:, -1, :].float()
+    return action_head(last_hidden)
+
+
+def load_action_head_if_present(
+    action_head: torch.nn.Linear,
+    ckpt_dir: str,
+    device: torch.device,
+) -> bool:
+    candidates = [
+        os.path.join(ckpt_dir, ACTION_HEAD_FILENAME),
+        os.path.join(os.path.dirname(os.path.abspath(ckpt_dir)), ACTION_HEAD_FILENAME),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            state_dict = torch.load(path, map_location=device, weights_only=True)
+            action_head.load_state_dict(state_dict)
+            logger.info("Loaded action head weights from: %s", path)
+            return True
+    return False
 
 # ── Action Category Sets ──
 _GENERATE_IDS   = {actions.ACTION_GEN_SLM, actions.ACTION_GEN_LLM}
@@ -278,20 +316,20 @@ def get_valid_action_mask(
 
 
 def sample_action(
-    model, 
+    model,
+    action_head: torch.nn.Linear,
     tokenizer, 
     prompt: str, 
     device: torch.device, 
     valid_mask: torch.Tensor,
-    temperature: float = 0.8, 
+    temperature: float = 1.0, 
     forced_action_id: Optional[int] = None
 ) -> Tuple[int, int, torch.Tensor]:
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
     with torch.no_grad():
-        logits = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-        action_tokens = get_action_token_tensor(tokenizer, logits.device)
-        action_logits = logits[action_tokens].float()  # Shape: [9]
+        action_tokens = get_action_token_tensor(tokenizer, device)
+        action_logits = forward_action_logits(model, action_head, inputs)[0]  # Shape: [9]
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
 
         # Log-probability strictly in the masked 9-action space for exact KL match
@@ -313,16 +351,18 @@ def sample_action(
 
 def rollout_one_trajectory(
     model,
+    action_head: torch.nn.Linear,
     tokenizer,
     engine,
     initial_state: GreenState,
     device: torch.device,
-    temperature: float = 0.8,
+    temperature: float = 1.0,
     forced_root_action: Optional[int] = None,
     use_action_mask: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Optional[GreenState], bool]:
     model.set_adapter("active_rl")
     model.eval()
+    action_head.eval()
 
     state = copy.deepcopy(initial_state)
     trajectory_steps = []
@@ -335,7 +375,7 @@ def rollout_one_trajectory(
         # Apply forced action override only at the root decision (Step 0)
         current_force = forced_root_action if step_i == 0 else None
         action_id, token_id, old_logp = sample_action(
-            model, tokenizer, prompt, device, valid_mask,
+            model, action_head, tokenizer, prompt, device, valid_mask,
             temperature=temperature, forced_action_id=current_force
         )
 
@@ -368,17 +408,19 @@ def rollout_one_trajectory(
 
 def rollout_batch_parallel(
     model,
+    action_head: torch.nn.Linear,
     tokenizer,
     engine,
     initial_states: List[GreenState],
     forced_root_actions: List[Optional[int]],
     device: torch.device,
-    temperature: float = 0.8,
+    temperature: float = 1.0,
     max_workers: int = 8,
     use_action_mask: bool = False,
 ):
     model.set_adapter("active_rl")
     model.eval()
+    action_head.eval()
     tokenizer.padding_side = "left"
 
     n = len(initial_states)
@@ -397,11 +439,10 @@ def rollout_batch_parallel(
             masks = torch.stack([build_action_mask(states[i], device, use_action_mask=use_action_mask) for i in active_idxs])
             inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
 
-            # 1. Single batched forward pass on L40S for all active rollouts
+            # 1. Single batched forward pass on GPU for all active rollouts (zero-init 9-action head)
             with torch.no_grad():
-                logits = model(**inputs, logits_to_keep=1).logits[:, -1, :]  # Left-padded: final token is next-token position
                 action_tokens = get_action_token_tensor(tokenizer, device)
-                action_logits = logits[:, action_tokens].float()
+                action_logits = forward_action_logits(model, action_head, inputs)
                 action_logits = action_logits.masked_fill(~masks, -1e9)
                 log_probs = F.log_softmax(action_logits, dim=-1)
 
@@ -449,6 +490,7 @@ def rollout_batch_parallel(
 
 def grpo_loss(
     model,
+    action_head: torch.nn.Linear,
     tokenizer,
     trajectories: List[List[Dict[str, Any]]],
     rewards: List[float],
@@ -520,20 +562,15 @@ def grpo_loss(
             valid_mask = step_data["valid_mask"].to(device)
             inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
-            # 1. Reference Model Log-probs (Frozen Base Model via disabled LoRA adapter)
-            model.eval()
-            with model.disable_adapter(), torch.no_grad():
-                ref_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-                action_tokens = get_action_token_tensor(tokenizer, ref_out.device)
-                ref_logits = ref_out[action_tokens].float()
-                ref_logits = ref_logits.masked_fill(~valid_mask, -1e9)
-                ref_log_probs = F.log_softmax(ref_logits, dim=-1)
+            # 1. Reference Policy Log-probs: exact uniform over valid actions (initial zero-head prior)
+            ref_logits = torch.zeros(9, dtype=torch.float32, device=device).masked_fill(~valid_mask, -1e9)
+            ref_log_probs = F.log_softmax(ref_logits, dim=-1)
 
-            # 2. Active Model Log-probs (Trainable Policy)
+            # 2. Active Model Log-probs (Trainable LoRA + 9-Action Linear Head)
             model.set_adapter("active_rl")
             model.train()
-            active_out = model(**inputs, logits_to_keep=1).logits[0, -1, :]
-            active_logits = active_out[action_tokens].float()
+            action_head.train()
+            active_logits = forward_action_logits(model, action_head, inputs)[0]
             active_logits = active_logits.masked_fill(~valid_mask, -1e9)
             active_log_probs = F.log_softmax(active_logits, dim=-1)
             active_probs = F.softmax(active_logits, dim=-1)
@@ -560,10 +597,11 @@ def grpo_loss(
 
 def save_adapter_checkpoint(
     model,
+    action_head: torch.nn.Linear,
     dest_dir: str,
     meta: Dict[str, Any],
 ) -> None:
-    """Crash-safe replacement of an adapter checkpoint directory with metadata."""
+    """Crash-safe replacement of an adapter + action head checkpoint directory with metadata."""
     abs_dest = os.path.abspath(dest_dir)
     parent_dir = os.path.dirname(abs_dest)
     base_name = os.path.basename(abs_dest)
@@ -578,6 +616,7 @@ def save_adapter_checkpoint(
 
     os.makedirs(tmp_dir, exist_ok=True)
     model.save_pretrained(tmp_dir, selected_adapters=["active_rl"])
+    torch.save(action_head.state_dict(), os.path.join(tmp_dir, ACTION_HEAD_FILENAME))
     with open(os.path.join(tmp_dir, "checkpoint_meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
@@ -754,6 +793,7 @@ def main():
     )
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+    action_head = create_zero_action_head(base_model.config.hidden_size, device)
     if args.resume_from:
         active_adapter_path = args.resume_from
         if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
@@ -762,8 +802,10 @@ def main():
         model = PeftModel.from_pretrained(
             base_model, active_adapter_path, adapter_name="active_rl", is_trainable=True
         )
+        if not load_action_head_if_present(action_head, args.resume_from, device):
+            logger.warning("No %s found in %s; keeping zero-initialized action head.", ACTION_HEAD_FILENAME, args.resume_from)
     else:
-        logger.info("Initializing fresh LoRA adapter on base model (direct GRPO without SFT)...")
+        logger.info("Initializing fresh LoRA adapter + zero-initialized 9-action head on base model (uniform random start)...")
         peft_config = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -780,8 +822,9 @@ def main():
             module.p = 0.0
 
     model.set_adapter("active_rl")
+    trainable_params = [p for p in model.parameters() if p.requires_grad] + list(action_head.parameters())
     optimizer = AdamW(
-        filter(lambda p: p.requires_grad, model.parameters()),
+        trainable_params,
         lr=args.learning_rate,
         betas=(args.adam_beta1, 0.999),
     )
@@ -917,6 +960,7 @@ def main():
 
             lockstep_trajs, lockstep_final_states, lockstep_format_valid = rollout_batch_parallel(
                 model,
+                action_head,
                 tokenizer,
                 engine,
                 lockstep_states,
@@ -964,7 +1008,7 @@ def main():
 
                 batch_rewards.extend(rewards)
                 sample_scaled_loss, sample_mean_kl, had_backward = grpo_loss(
-                    model, tokenizer, trajectories, rewards, correct_flags,
+                    model, action_head, tokenizer, trajectories, rewards, correct_flags,
                     args.joule_lambda, device,
                     batch_scale=expected_groups_per_window,
                     kl_coef=args.kl_coef,
@@ -986,10 +1030,10 @@ def main():
                     # Compensate for zero-variance (all-fail) groups without blowing up variance
                     if active_groups_in_window < expected_groups_per_window:
                         grad_rescale = min(3.0, float(expected_groups_per_window) / float(active_groups_in_window))
-                        for p in model.parameters():
+                        for p in trainable_params:
                             if p.grad is not None:
                                 p.grad.mul_(grad_rescale)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=0.5)
                     optimizer.step()
                     warmup_scheduler.step()
                 optimizer.zero_grad()
@@ -1038,6 +1082,7 @@ def main():
                 latest_path = os.path.join(args.output_dir, "latest")
                 save_adapter_checkpoint(
                     model,
+                    action_head,
                     latest_path,
                     {
                         "step": step + 1,
@@ -1050,19 +1095,24 @@ def main():
                 logger.info("Saved latest checkpoint to %s (step %d)", latest_path, step + 1)
                 if args.keep_all_checkpoints:
                     ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
+                    os.makedirs(ckpt_path, exist_ok=True)
                     model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
+                    torch.save(action_head.state_dict(), os.path.join(ckpt_path, ACTION_HEAD_FILENAME))
                     logger.info("Saved step checkpoint to %s", ckpt_path)
 
             if (step + 1) in snapshot_steps and not (
                 args.keep_all_checkpoints and (step + 1) % args.save_every == 0
             ):
                 ckpt_path = os.path.join(args.output_dir, f"step_{step+1}")
+                os.makedirs(ckpt_path, exist_ok=True)
                 model.save_pretrained(ckpt_path, selected_adapters=["active_rl"])
+                torch.save(action_head.state_dict(), os.path.join(ckpt_path, ACTION_HEAD_FILENAME))
                 logger.info("Saved scheduled grid checkpoint to %s", ckpt_path)
 
             if (step + 1) % args.eval_every == 0:
                 logger.info(f"{'='*20} Evaluation Phase (Step {step+1}) {'='*20}")
                 model.eval()
+                action_head.eval()
                 eval_rewards = []
                 eval_accuracy = 0.0
                 eval_joules = []
@@ -1083,6 +1133,7 @@ def main():
                     ]
                     chunk_trajs, chunk_final_states, chunk_format_valids = rollout_batch_parallel(
                         model,
+                        action_head,
                         tokenizer,
                         engine,
                         chunk_states,
@@ -1162,6 +1213,7 @@ def main():
                         best_path = os.path.join(args.output_dir, "best")
                         save_adapter_checkpoint(
                             model,
+                            action_head,
                             best_path,
                             {
                                 "step": step + 1,
@@ -1179,6 +1231,7 @@ def main():
                         )
 
                 model.train()
+                action_head.train()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 logger.info(f"{'='*60}")

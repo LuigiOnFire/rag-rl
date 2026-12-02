@@ -39,6 +39,7 @@ TOTAL_STEPS="${TOTAL_STEPS:-200}"
   --gradient_accum 8 \
   --lora_r 16 \
   --lora_alpha 32 \
+  --use-action-mask \
   --no-force-trajectory \
   --seed 42 \
   --no_wandb \

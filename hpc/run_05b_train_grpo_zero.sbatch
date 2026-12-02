@@ -51,6 +51,7 @@ if [ $# -eq 0 ]; then
         --lora_alpha 32 \
         --total_steps 1000 \
         --save_steps 500,750,1000 \
+        --use-action-mask \
         --no-force-trajectory \
         --seed 42
 fi

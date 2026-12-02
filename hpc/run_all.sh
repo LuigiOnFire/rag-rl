@@ -76,6 +76,7 @@ if [ "$GRPO_ZERO" -eq 1 ]; then
         --start_step 0 \
         --total_steps 1000 \
         --save_steps 500,750,1000 \
+        --use-action-mask \
         --no-force-trajectory \
         --seed 42)
     echo "  grpo_p1    Job ID: $JOB05_P1"
@@ -99,6 +100,7 @@ if [ "$GRPO_ZERO" -eq 1 ]; then
         --start_step 1000 \
         --total_steps 2000 \
         --save_steps 1500,1750,2000 \
+        --use-action-mask \
         --no-force-trajectory \
         --seed 42)
     echo "  grpo_p2    Job ID: $JOB05_P2"
@@ -110,6 +112,7 @@ if [ "$GRPO_ZERO" -eq 1 ]; then
         --num_samples 200 \
         --seed 42 \
         --skip_sft \
+        --use-action-mask \
         --output_json results/eval_thrifty_rag_grpo_zero_2stage.json \
         --checkpoints \
             models/thrifty-rag-grpo-zero-p1-hotpot/step_1000 \
