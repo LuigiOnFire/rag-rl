@@ -705,10 +705,11 @@ def build_training_engine(
 
 def main():
     parser = argparse.ArgumentParser(description="Direct GRPO Training from Base Model (No SFT)")
-    parser.add_argument("--learning_rate", type=float, default=5.0e-6, help="Peak learning rate after warmup (LoRA GRPO-Zero default: 5.0e-6)")
+    parser.add_argument("--learning_rate", type=float, default=1.0e-5, help="Peak LoRA learning rate after warmup (LoRA GRPO-Zero default: 1.0e-5)")
+    parser.add_argument("--head_lr_mult", type=float, default=5.0, help="LR multiplier for the freshly zero-initialized 9-action linear head (default: 5.0)")
     parser.add_argument("--lr_schedule", choices=["cosine", "constant"], default="cosine", help="LR decay schedule after warmup")
     parser.add_argument("--warmup_updates", type=int, default=None, help="Linear warmup optimizer updates (default: 5%% of stage updates)")
-    parser.add_argument("--min_lr", type=float, default=5.0e-7, help="Absolute cosine decay floor LR (overrides --min_lr_ratio when set; default: 5.0e-7)")
+    parser.add_argument("--min_lr", type=float, default=1.0e-6, help="Absolute cosine decay floor LR (overrides --min_lr_ratio when set; default: 1.0e-6)")
     parser.add_argument("--min_lr_ratio", type=float, default=0.1, help="Fallback cosine decay floor fraction of peak LR if --min_lr is None")
     parser.add_argument("--kl_coef", type=float, default=0.001, help="KL divergence penalty beta (Search-R1 / RL-Zero default: 0.001)")
     parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="PPO clipping epsilon (default: 0.2)")
@@ -717,8 +718,8 @@ def main():
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
     parser.add_argument("--run_name", type=str, default="thrifty-rag-grpo-zero")
     parser.add_argument("--output_dir", type=str, default="models/thrifty-rag-grpo-zero")
-    parser.add_argument("--gradient_accum", type=int, default=8, help="Gradient accumulation steps (default: 8 => 16 prompts/update)")
-    parser.add_argument("--joule_lambda", type=float, default=7.0e-6, help="Energy penalty coefficient (default: 7.0e-6)")
+    parser.add_argument("--gradient_accum", type=int, default=4, help="Gradient accumulation steps (default: 4 => 8 prompts / 32 rollouts per update)")
+    parser.add_argument("--joule_lambda", type=float, default=1.5e-5, help="Energy penalty coefficient (default: 1.5e-5)")
     parser.add_argument("--seed", type=int, default=42, help="Global random seed")
     parser.add_argument("--resume_from", type=str, default=None, help="Path to checkpoint directory to resume from")
     parser.add_argument("--start_step", type=int, default=0, help="Step number to resume training from")
@@ -822,10 +823,14 @@ def main():
             module.p = 0.0
 
     model.set_adapter("active_rl")
-    trainable_params = [p for p in model.parameters() if p.requires_grad] + list(action_head.parameters())
+    lora_params = [p for p in model.parameters() if p.requires_grad]
+    head_params = list(action_head.parameters())
+    trainable_params = lora_params + head_params
     optimizer = AdamW(
-        trainable_params,
-        lr=args.learning_rate,
+        [
+            {"params": lora_params, "lr": args.learning_rate},
+            {"params": head_params, "lr": args.learning_rate * args.head_lr_mult},
+        ],
         betas=(args.adam_beta1, 0.999),
     )
     warmup_scheduler = build_lr_scheduler(

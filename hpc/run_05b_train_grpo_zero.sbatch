@@ -38,15 +38,16 @@ if [ $# -eq 0 ]; then
         --run_name thrifty-rag-grpo-zero-p1-hotpot \
         --output_dir models/thrifty-rag-grpo-zero-p1-hotpot \
         --datasets hotpot \
-        --joule_lambda 7.0e-6 \
-        --learning_rate 5.0e-6 \
-        --min_lr 5.0e-7 \
+        --joule_lambda 1.5e-5 \
+        --learning_rate 1.0e-5 \
+        --head_lr_mult 5.0 \
+        --min_lr 1.0e-6 \
         --warmup_updates 12 \
         --kl_coef 0.001 \
         --clip_eps 0.2 \
         --temperature 1.0 \
         --num_generations 4 \
-        --gradient_accum 8 \
+        --gradient_accum 4 \
         --lora_r 16 \
         --lora_alpha 32 \
         --total_steps 1000 \
