@@ -239,53 +239,43 @@ def build_action_mask(
     return torch.ones(9, dtype=torch.bool, device=device)
 
 
-def get_valid_action_mask(state: GreenState, device: torch.device) -> torch.Tensor:
+def get_valid_action_mask(
+    state: GreenState,
+    device: torch.device,
+    max_steps: int = MAX_STEPS_PER_TRAJ,
+) -> torch.Tensor:
     """
-    Returns a boolean mask of shape [9] indicating valid primitive actions
-    given the current subquery state machine.
+    Returns a boolean mask of shape [9] masking ONLY transitions that are
+    mathematically guaranteed to fail (100% failure):
+      1. Action 8 (ACTION_FAIL): always terminates with status="FAILED" and empty answer.
+      2. Non-GEN actions when steps_remaining <= unanswered_subqueries + 1:
+         answering each remaining subquery plus the main query requires at least
+         (unanswered_subqueries + 1) GEN (0/1) steps; any other action guarantees timeout.
+      3. DEC actions (6, 7) when steps_remaining <= 2:
+         decomposing consumes 1 step and creates >=1 pending subquery, leaving <=1 step
+         for >=2 required GEN calls, which guarantees timeout.
     """
-    mask = torch.zeros(9, dtype=torch.bool, device=device)
+    mask = torch.ones(9, dtype=torch.bool, device=device)
     history = state.get("history", [])
     subqueries = state.get("subqueries", [])
-    active_sq = get_active_subquery(state)
 
-    # 1. Root step (Step 0): allow all core actions except abort (8)
-    if not history:
-        mask[[0, 1, 2, 3, 4, 5, 6, 7]] = True
+    # 1. ACTION_FAIL (8) always terminates in failure with no answer.
+    mask[actions.ACTION_FAIL] = False
+
+    steps_remaining = max(0, max_steps - len(history))
+    unanswered_subqueries = sum(
+        1 for sq in subqueries if sq.get("status") != "ANSWERED"
+    )
+
+    # 2. Must spend remaining steps on GEN (0/1) to finish all subqueries + main answer.
+    if steps_remaining <= unanswered_subqueries + 1:
+        mask[:] = False
+        mask[[actions.ACTION_GEN_SLM, actions.ACTION_GEN_LLM]] = True
         return mask
 
-    last_act = history[-1].get("action_id")
-
-    # 2. Inside an active Decomposition Subquery Loop
-    if active_sq is not None:
-        if last_act in (6, 7, 0, 1):
-            # Just decomposed OR just answered the previous subquery:
-            # MUST retrieve documents for the new active subquery first
-            mask[[2, 3]] = True
-        elif last_act in (2, 3):
-            # Just retrieved for the active subquery:
-            # Either reason over the docs (4, 5) or answer the subquery (0, 1)
-            mask[[0, 1, 4, 5]] = True
-        else:
-            # Just reasoned (4, 5) on the active subquery:
-            # MUST answer the subquery now to advance to the next subquery
-            mask[[0, 1]] = True
-        return mask
-
-    # 3. All subqueries have been ANSWERED: synthesize final answer
-    if len(subqueries) > 0 and active_sq is None:
-        mask[[0, 1]] = True
-        return mask
-
-    # 4. Standard (non-decomposed) trajectory after Step 0
-    if last_act in (2, 3):
-        # After retrieval: can generate (0, 1), reason (4, 5), retrieve again (2, 3), or decompose (6)
-        mask[[0, 1, 2, 3, 4, 5, 6]] = True
-    elif last_act in (4, 5):
-        # After reasoning: must retrieve (2, 3) or generate (0, 1) — prevents 5->5->5 loops
-        mask[[0, 1, 2, 3]] = True
-    else:
-        mask[[0, 1, 2, 3, 4, 5]] = True
+    # 3. Decomposing with <=2 steps left leaves <=1 step for >=2 required GEN calls.
+    if steps_remaining <= 2:
+        mask[[actions.ACTION_DEC_LLM, actions.ACTION_DEC_RSN]] = False
 
     return mask
 
