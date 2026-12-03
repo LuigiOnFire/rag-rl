@@ -38,6 +38,7 @@ from src.data.loader import MixedStreamer
 from src.env.state import GreenState, create_initial_state, get_active_subquery
 from src.env.retriever import GlobalRetriever
 from src.env.engine import GreenEngine, corpus_type_for_dataset
+from src.env.cost_table import get_router_decision_joules
 from src.agent import actions
 from src.agent.prompts import format_state_for_prompt
 from src.oracle.judge import SoftJudge
@@ -219,13 +220,23 @@ def rollout_greedy(
 ) -> Tuple[List[int], GreenState, bool]:
     model.eval()
     state = copy.deepcopy(initial_state)
+    state["router_joules"] = 0.0
     action_ids = []
     format_valid = False
+    offline_router_j = get_router_decision_joules() if engine.offline_energy else 0.0
 
     for _ in range(MAX_STEPS_PER_TRAJ):
         prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
         valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
-        action_id = greedy_action(model, tokenizer, prompt, valid_mask, device)
+        if torch.cuda.is_available() and not engine.offline_energy:
+            torch.cuda.synchronize()
+        with engine.track_energy("ROUTER_DECISION") as router_metrics:
+            action_id = greedy_action(model, tokenizer, prompt, valid_mask, device)
+            if torch.cuda.is_available() and not engine.offline_energy:
+                torch.cuda.synchronize()
+        router_step_j = offline_router_j if engine.offline_energy else float(router_metrics.get("cost", 0.0))
+        state["router_joules"] = float(state.get("router_joules", 0.0)) + router_step_j
+        state["total_joules"] = float(state.get("total_joules", 0.0)) + router_step_j
         action_ids.append(action_id)
 
         try:
@@ -323,6 +334,7 @@ def summarize_records(
     f1 = float(np.mean([r["f1"] for r in records]))
     mean_joules = float(np.mean([r["joules"] for r in records]))
     median_joules = float(np.median([r["joules"] for r in records]))
+    mean_router_joules = float(np.mean([r.get("router_joules", 0.0) for r in records]))
     mean_latency = float(np.mean([r["latency_sec"] for r in records]))
     effective_power_w = mean_joules / max(mean_latency, 1e-6)
     avg_steps = float(np.mean([r["num_steps"] for r in records]))
@@ -413,6 +425,7 @@ def summarize_records(
         "f1": f1,
         "mean_joules": mean_joules,
         "median_joules": median_joules,
+        "mean_router_joules": mean_router_joules,
         "mean_latency_sec": mean_latency,
         "effective_power_watts": effective_power_w,
         "avg_steps": avg_steps,
@@ -500,6 +513,7 @@ def evaluate_policy(
             f1_score = compute_f1(final_answer, gold_refs)
 
         joules = float(final_state.get("total_joules", 0.0)) if final_state else 0.0
+        router_joules = float(final_state.get("router_joules", 0.0)) if final_state else 0.0
         path_str = " -> ".join(str(a) for a in action_ids)
         is_multi_hop = len(action_ids) > 2
         has_decompose = any(a in _DECOMPOSE_IDS for a in action_ids)
@@ -508,6 +522,7 @@ def evaluate_policy(
             "q_idx": idx,
             "dataset": dataset,
             "label": label,
+            "router_joules": router_joules,
             "question": question,
             "ground_truth": ground_truth,
             "prediction": final_answer,

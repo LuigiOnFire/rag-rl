@@ -70,8 +70,10 @@ _CACHE: Dict[str, object] = {
     "mtime": None,
     "datasets": None,
     "default": None,
+    "router_decision": None,
 }
 _WARNED_LEGACY_FALLBACK = False
+DEFAULT_ROUTER_DECISION_JOULES = 0.0
 
 
 def normalize_dataset_key(dataset: Optional[str]) -> str:
@@ -145,13 +147,41 @@ def _parse_cost_table_payload(payload: dict) -> Tuple[Dict[str, Dict[int, float]
     return datasets_map, default_map
 
 
+def _parse_router_decision_joules(payload: dict) -> float:
+    if not isinstance(payload, dict):
+        return DEFAULT_ROUTER_DECISION_JOULES
+    raw = payload.get("router_decision")
+    if isinstance(raw, dict):
+        if "mean_joules" in raw:
+            return max(0.0, float(raw["mean_joules"]))
+        if "joules" in raw:
+            return max(0.0, float(raw["joules"]))
+    elif raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            pass
+    telem = payload.get("telemetry")
+    if isinstance(telem, dict) and isinstance(telem.get("router_decision"), dict):
+        rt = telem["router_decision"]
+        if "mean_joules" in rt:
+            return max(0.0, float(rt["mean_joules"]))
+    return DEFAULT_ROUTER_DECISION_JOULES
+
+
 def reload_cost_table(path: str = COST_TABLE_PATH) -> Tuple[Dict[str, Dict[int, float]], Dict[int, float]]:
     """Load (or reload if file mtime changed) calibrated costs from disk."""
     global _WARNED_LEGACY_FALLBACK
 
     abs_path = os.path.abspath(path)
     if not os.path.isfile(abs_path):
-        _CACHE.update({"path": abs_path, "mtime": None, "datasets": {}, "default": {}})
+        _CACHE.update({
+            "path": abs_path,
+            "mtime": None,
+            "datasets": {},
+            "default": {},
+            "router_decision": DEFAULT_ROUTER_DECISION_JOULES,
+        })
         if not _WARNED_LEGACY_FALLBACK:
             logger.warning(
                 "Calibrated cost table not found at %s; falling back to legacy Qwen/FlatIP Table III costs. "
@@ -169,16 +199,28 @@ def reload_cost_table(path: str = COST_TABLE_PATH) -> Tuple[Dict[str, Dict[int, 
         with open(abs_path, "r", encoding="utf-8") as f:
             payload = json.load(f)
         datasets_map, default_map = _parse_cost_table_payload(payload)
+        router_j = _parse_router_decision_joules(payload)
         _CACHE.update({
             "path": abs_path,
             "mtime": mtime,
             "datasets": datasets_map,
             "default": default_map,
+            "router_decision": router_j,
         })
         return datasets_map, default_map
     except Exception as exc:
         logger.warning("Failed to parse %s (%s); falling back to legacy Table III costs.", path, exc)
         return {}, {}
+
+
+def get_router_decision_joules(cost_table_path: str = COST_TABLE_PATH) -> float:
+    """
+    Return the calibrated per-decision energy cost (Joules) of a single Director/Router
+    forward pass (Qwen/Qwen2.5-3B-Instruct, logits_to_keep=1), or 0.0 if not yet calibrated.
+    """
+    reload_cost_table(cost_table_path)
+    val = _CACHE.get("router_decision")
+    return float(val) if val is not None else DEFAULT_ROUTER_DECISION_JOULES
 
 
 def get_offline_step_joules(dataset: str, action_id: int, cost_table_path: str = COST_TABLE_PATH) -> float:

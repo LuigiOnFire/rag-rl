@@ -49,7 +49,7 @@ echo "Submitting 04_test_loop (waiting for $JOB03)..."
 JOB04=$(sbatch --parsable --dependency=afterok:$JOB03 hpc/run_04_test_loop.sbatch)
 echo "  test_loop  Job ID: $JOB04"
 
-# Step 05a (Stage 1): HotpotQA Multi-Hop Mastery (forced exploration + peak LR 1.5e-6 -> 5e-7)
+# Step 05a (Stage 1): HotpotQA Multi-Hop Mastery (FSM-masked + forced exploration, 1,000 steps)
 echo "Submitting 05a_train_grpo_p1_hotpot (waiting for $JOB04)..."
 JOB05_P1=$(sbatch --parsable --dependency=afterok:$JOB04 hpc/run_05_train_grpo.sbatch \
     --run_name thrifty-rag-grpo-p1-hotpot \
@@ -65,10 +65,11 @@ JOB05_P1=$(sbatch --parsable --dependency=afterok:$JOB04 hpc/run_05_train_grpo.s
     --total_steps 1000 \
     --save_steps 500,750,1000 \
     --force-trajectory \
+    --use-action-mask \
     --seed 42)
 echo "  grpo_p1    Job ID: $JOB05_P1"
 
-# Step 05b (Stage 2): Mixed-Dataset Transfer & Thrifty Calibration (organic 4-rollout sampling)
+# Step 05b (Stage 2): Mixed-Dataset Transfer & Thrifty Calibration (organic 4-rollout, 2,000 steps)
 echo "Submitting 05b_train_grpo_p2_mixed (waiting for $JOB05_P1)..."
 JOB05_P2=$(sbatch --parsable --dependency=afterok:$JOB05_P1 hpc/run_05_train_grpo.sbatch \
     --run_name thrifty-rag-grpo-p2-mixed \
@@ -82,9 +83,10 @@ JOB05_P2=$(sbatch --parsable --dependency=afterok:$JOB05_P1 hpc/run_05_train_grp
     --kl_coef 0.0015 \
     --gradient_accum 8 \
     --start_step 1000 \
-    --total_steps 2000 \
-    --save_steps 1500,1750,2000 \
+    --total_steps 3000 \
+    --save_steps 1500,2000,2500,3000 \
     --no-force-trajectory \
+    --use-action-mask \
     --seed 42)
 echo "  grpo_p2    Job ID: $JOB05_P2"
 
@@ -94,12 +96,14 @@ JOB06=$(sbatch --parsable --dependency=afterok:$JOB05_P2 hpc/run_06_eval_checkpo
     --datasets hotpot squad nq \
     --num_samples 200 \
     --seed 42 \
+    --use-action-mask \
     --output_json results/eval_thrifty_rag_2stage.json \
     --checkpoints \
         models/thrifty-rag-grpo-p1-hotpot/step_1000 \
         models/thrifty-rag-grpo-p2-mixed/step_1500 \
-        models/thrifty-rag-grpo-p2-mixed/step_1750 \
         models/thrifty-rag-grpo-p2-mixed/step_2000 \
+        models/thrifty-rag-grpo-p2-mixed/step_2500 \
+        models/thrifty-rag-grpo-p2-mixed/step_3000 \
         models/thrifty-rag-grpo-p2-mixed/best)
 echo "  eval       Job ID: $JOB06"
 

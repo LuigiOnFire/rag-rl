@@ -536,13 +536,14 @@ class TestPipelineScripts(unittest.TestCase):
             self.assertIn("hotpot", payload["datasets"])
             self.assertIn("squad", payload["datasets"])
 
-            # Write distinct per-dataset calibrated numbers and verify get_offline_step_joules reads them
+            # Write distinct per-dataset calibrated numbers + router_decision and verify getters read them
             custom = {
                 "datasets": {
                     "hotpot": {"0": 12.5, "3": 88.0},
                     "squad": {"0": 9.0, "3": 140.0},
                 },
                 "default": {"0": 10.75, "3": 114.0},
+                "router_decision": 18.5,
             }
             with open(cal_path, "w", encoding="utf-8") as f:
                 json.dump(custom, f)
@@ -560,6 +561,20 @@ class TestPipelineScripts(unittest.TestCase):
                 cost_table.get_offline_step_joules("nq", actions.ACTION_RET_VEC, cost_table_path=cal_path),
                 114.0,
             )
+            self.assertAlmostEqual(
+                cost_table.get_router_decision_joules(cost_table_path=cal_path),
+                18.5,
+            )
+
+    def test_codecarbon_gpu_id_resolution_scopes_to_allocated_gpu(self):
+        from src.env.energy import resolve_allocated_gpu_ids
+
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2", "SLURM_JOB_GPUS": "0,1"}, clear=False):
+            self.assertEqual(resolve_allocated_gpu_ids(), [2])
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "", "SLURM_STEP_GPUS": "1,3"}, clear=False):
+            self.assertEqual(resolve_allocated_gpu_ids(), [1, 3])
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "none", "SLURM_STEP_GPUS": "", "SLURM_JOB_GPUS": ""}, clear=False):
+            self.assertIsNone(resolve_allocated_gpu_ids())
 
     def test_multicorpus_engine_and_dec_rsn_strategy_persistence(self):
         from src.agent import actions, workers

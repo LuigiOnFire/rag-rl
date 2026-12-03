@@ -68,6 +68,10 @@ apptainer exec --nv \
         if [ -n "${LLM_MODEL:-}" ]; then ./bin/ollama pull "$LLM_MODEL"; fi
         if [ -n "${SLM_MODEL:-}" ]; then ./bin/ollama pull "$SLM_MODEL"; fi
 
+        # Preserve allocated GPU IDs before stripping SLURM_* env vars for CodeCarbon
+        if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] && [ -n "${SLURM_STEP_GPUS:-${SLURM_JOB_GPUS:-}}" ]; then
+            export CUDA_VISIBLE_DEVICES="${SLURM_STEP_GPUS:-${SLURM_JOB_GPUS}}"
+        fi
         # Strip all SLURM variables before Python/CodeCarbon launches
         for var in $(compgen -v | grep "^SLURM_" || true); do
             unset "$var"

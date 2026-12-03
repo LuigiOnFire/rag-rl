@@ -37,6 +37,7 @@ from src.env.state import GreenState, create_initial_state, get_active_subquery
 
 from src.env.retriever import GlobalRetriever
 from src.env.engine import GreenEngine, MultiCorpusEngine, corpus_type_for_dataset
+from src.env.cost_table import get_router_decision_joules
 from src.agent import actions
 from src.agent.prompts import format_state_for_prompt
 from src.oracle.judge import SoftJudge
@@ -340,6 +341,7 @@ def rollout_one_trajectory(
     state = copy.deepcopy(initial_state)
     trajectory_steps = []
     format_valid = False
+    router_decision_j = get_router_decision_joules()
 
     for step_i in range(MAX_STEPS_PER_TRAJ):
         prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
@@ -365,6 +367,8 @@ def rollout_one_trajectory(
 
         try:
             new_state = engine.step(state, action_id)
+            if router_decision_j > 0.0:
+                new_state["total_joules"] = float(new_state.get("total_joules", prev_joules)) + router_decision_j
             format_valid = True
         except Exception as exc:
             logger.warning("Engine step error: %s", exc)
@@ -399,6 +403,7 @@ def rollout_batch_parallel(
     trajs = [[] for _ in range(n)]
     format_valids = [False] * n
     active = [True] * n
+    router_decision_j = get_router_decision_joules()
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for step_i in range(MAX_STEPS_PER_TRAJ):
@@ -446,6 +451,8 @@ def rollout_batch_parallel(
             for idx, fut in futures.items():
                 try:
                     new_state = fut.result()
+                    if router_decision_j > 0.0:
+                        new_state["total_joules"] = float(new_state.get("total_joules", 0.0)) + router_decision_j
                     format_valids[idx] = True
                     states[idx] = new_state
                     step_j = max(0.0, float(new_state.get("total_joules", 0.0)) - trajs[idx][-1]["prev_joules"])

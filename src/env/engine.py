@@ -17,6 +17,7 @@ from src.agent import actions, workers
 from src.env.retriever import EphemeralRetriever, GlobalRetriever
 from typing import Union
 from src.env.cost_table import get_offline_step_joules
+from src.env.energy import create_emissions_tracker, extract_task_energy
 
 trace_logger = logging.getLogger("LLM_TRACE")
 trace_logger.addHandler(logging.NullHandler())
@@ -38,20 +39,12 @@ class GreenEngine:
         self.tracker = None
 
         if not offline_energy:
-            hidden_slurm_vars = {}
-            for key in list(os.environ.keys()):
-                if key.startswith("SLURM"):
-                    hidden_slurm_vars[key] = os.environ.pop(key)
-
-            try:
-                self.tracker = EmissionsTracker(
-                    measure_power_secs=0.5,
-                    save_to_file=False,
-                    log_level="error"
-                )
-                self.tracker.start()
-            finally:
-                os.environ.update(hidden_slurm_vars)
+            self.tracker, self.tracked_gpu_ids = create_emissions_tracker(
+                measure_power_secs=0.25,
+                tracking_mode="process",
+            )
+        else:
+            self.tracked_gpu_ids = None
     
     def get_cost(self, action_id: int, dataset: str = "hotpot") -> float:
         return get_offline_step_joules(dataset, action_id)
@@ -79,15 +72,11 @@ class GreenEngine:
             yield metrics
         finally:
             task = self.tracker.stop_task(task_name)
-            # Robust extraction matching
-            if task and hasattr(task, 'emissions_data'):
-                energy_kwh = task.emissions_data.energy_consumed
-            elif task and hasattr(task, 'energy_consumed'):
-                energy_kwh = task.energy_consumed
-            else:
-                energy_kwh = 0.0
-                
-            metrics['cost'] = energy_kwh * 3_600_000
+            energy_parts = extract_task_energy(task)
+            metrics["cost"] = energy_parts["total_joules"]
+            metrics["gpu_cost"] = energy_parts["gpu_joules"]
+            metrics["cpu_cost"] = energy_parts["cpu_joules"]
+            metrics["ram_cost"] = energy_parts["ram_joules"]
     
     
     def step(self, state: GreenState, action_id: int, argument: Optional[str] = None) -> GreenState:

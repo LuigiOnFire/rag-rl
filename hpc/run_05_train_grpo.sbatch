@@ -47,6 +47,7 @@ if [ $# -eq 0 ]; then
         --total_steps 1000 \
         --save_steps 500,750,1000 \
         --force-trajectory \
+        --use-action-mask \
         --seed 42
 fi
 

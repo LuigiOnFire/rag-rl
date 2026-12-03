@@ -8,7 +8,7 @@ from src.env.state import GreenState, GreenHistoryItem
 from src.env.retriever import EphemeralRetriever
 from src.oracle.judge import SoftJudge
 from src.env.engine import GreenEngine
-from src.env.cost_table import get_offline_step_joules
+from src.env.cost_table import get_offline_step_joules, get_router_decision_joules
 
 logging.getLogger().setLevel(logging.INFO)
 
@@ -24,18 +24,20 @@ AVG_DECOMPOSE_SUBQUERIES = 3
 
 def strategy_cost(strategy: list, dataset: str = "hotpot") -> float:
     """
-    Estimate the total expected Joule cost for a WaterfallOracle strategy.
+    Estimate the total expected Joule cost for a WaterfallOracle strategy,
+    including the Director's per-step decision cost.
     
-    - int entries: a single action at its calibrated cost.
+    - int entries: a single action at its calibrated cost + 1 router decision.
     - tuple entries: a repeat block executed once per subquery, so the cost
       of the tuple body is multiplied by AVG_DECOMPOSE_SUBQUERIES.
     """
+    router_j = get_router_decision_joules()
     total = 0.0
     for entry in strategy:
         if isinstance(entry, tuple):
-            total += AVG_DECOMPOSE_SUBQUERIES * sum(get_cost(a, dataset=dataset) for a in entry)
+            total += AVG_DECOMPOSE_SUBQUERIES * sum(get_cost(a, dataset=dataset) + router_j for a in entry)
         else:
-            total += get_cost(entry, dataset=dataset)
+            total += get_cost(entry, dataset=dataset) + router_j
     return total
 
 class OracleInterface:
