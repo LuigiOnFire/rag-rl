@@ -40,7 +40,7 @@ class GreenEngine:
 
         if not offline_energy:
             self.tracker, self.tracked_gpu_ids = create_emissions_tracker(
-                measure_power_secs=0.25,
+                measure_power_secs=15.0,
                 tracking_mode="process",
             )
         else:

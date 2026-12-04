@@ -38,13 +38,18 @@ def resolve_allocated_gpu_ids() -> Optional[List[int]]:
 
 
 def create_emissions_tracker(
-    measure_power_secs: float = 0.25,
+    measure_power_secs: float = 15.0,
     tracking_mode: str = "process",
 ) -> Tuple[EmissionsTracker, Optional[List[int]]]:
     """
     Initialize and start a process- and GPU-scoped CodeCarbon EmissionsTracker
     while temporarily hiding SLURM_* env vars (which can cause CodeCarbon's
     internal Slurm parser to fail inside containers).
+
+    Note: `start_task()` / `stop_task()` capture synchronous hardware deltas at
+    exact task boundaries, so keeping `measure_power_secs=15.0` avoids a
+    CodeCarbon 3.2.x `PeriodicScheduler` thread-storm when `tracking_mode="process"`
+    scans `/proc` on busy many-core HPC nodes.
     """
     gpu_ids = resolve_allocated_gpu_ids()
 

@@ -108,7 +108,7 @@ class EnergyCalibrator:
     def _start_tracker(self) -> EmissionsTracker:
         """Start process- and GPU-scoped CodeCarbon tracker while hiding SLURM_* env vars."""
         tracker, gpu_ids = create_emissions_tracker(
-            measure_power_secs=0.25,
+            measure_power_secs=15.0,
             tracking_mode="process",
         )
         self.tracked_gpu_ids = gpu_ids
@@ -390,8 +390,11 @@ class EnergyCalibrator:
                 self.default_costs[key] = round(statistics.mean(vals), 4) if vals else 0.0
         finally:
             tracker.stop()
-            payload = self.save()
-            self._print_lambda_guidance()
+            if self.dataset_costs:
+                payload = self.save()
+                self._print_lambda_guidance()
+            else:
+                payload = {}
 
         return payload
 
