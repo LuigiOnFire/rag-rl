@@ -635,3 +635,131 @@ sbatch hpc/run_05_train_grpo.sbatch \
   --gradient_accum 8 \
   --datasets hotpot,squad,nq \
   --no-force-trajectory
+```
+
+---
+
+## Phase 13 (v13): Single-GPU CodeCarbon Calibration, Router Energy Accounting & 2-Stage 3-$\lambda_J$ Publication Sweep (Jobs `70395`–`70402`)
+
+### Infrastructure & Accounting Fixes (Commits `9392b28`, `4de646c`, `5c3521f`)
+* **All-Qwen2.5 Stack & 2-Stage Curriculum:** Standardized Director (`Qwen/Qwen2.5-3B-Instruct`), SLM worker (`qwen2.5:3b`), and LLM worker (`qwen2.5:32b`) with dual matched HNSW corpora (`fullwiki` for HotpotQA, `squad_wiki` for SQuAD/NQ), per-stage cosine LR (`peak=1.5e-6`, `min_lr=5.0e-7`, `warmup_updates=12`), bounded zero-grad batch compensation (`min(3.0, expected/active)`), and FSM action masking (`--use-action-mask`).
+* **Single-GPU Process-Scoped CodeCarbon (`src/env/energy.py`):** Replaced shared-node `tracking_mode="machine"` (which inflated Joules 2–5× across shared 224-core / 4-GPU nodes) with `tracking_mode="process"`, explicit `gpu_ids` resolved from `CUDA_VISIBLE_DEVICES`/`SLURM_*_GPUS`, and `measure_power_secs=15.0` (fixing the CodeCarbon 3.2.3 thread-storm hang observed in job `70236`).
+* **Router Decision Energy Accounting:** Added live calibration of the 3B Director forward pass (`router_decision = 16.16 J`, `58.5 ms` in `data/meta/cost_table.json`), charged on every router step during offline training and measured live during `06_eval_checkpoints.py`.
+* **Fresh Calibrated Costs (Job `70395`, `00:20:24`):**
+  * `GEN_SLM`: `52–68 J` | `GEN_LLM`: `161–219 J` (~3.5× true separation)
+  * `RET_KEY`: `46–59 J` | `RET_VEC`: `147–185 J` (~3× separation)
+  * `RSN_SLM`: `95–100 J` | `RSN_LLM`: `1,043–1,164 J` (~11× separation)
+  * `DEC_LLM`: `670–697 J` | `DEC_RSN`: `1,308–1,573 J` | `router_decision`: `16.16 J`
+
+### Sweep Configuration & Observed Results (`70396`–`70402`)
+Launched three 2-stage runs across $\lambda_J \in \{2\text{e-6}, 1\text{e-5}, 5\text{e-5}\}$:
+* **Stage 1 (`0 -> 1000`, HotpotQA, `--force-trajectory --use-action-mask`):**
+  * `70396` (`2e-6`), `70398` (`1e-5`), `70400` (`5e-5`) all completed cleanly in `11.8–12.7h` with near-zero timeouts (`1–5` across 4,000 rollouts each, down from `348` unmasked).
+  * All three converged to nearly identical `step_1000` checkpoints (`50.0–50.9%` rollout acc, `27.6–28.8%` dec, `100% [2 -> 1]` greedy eval).
+* **Stage 2 (`1000 -> 3000`, Mixed `hotpot,squad,nq`, `--no-force-trajectory --use-action-mask`):**
+  * `70397` (`2e-6` P2): **TIMEOUT** at `48:00:10` at step `2889/3000` (`latest` @ 2850, `best` @ 2500). Late rollouts: `42.0%` acc (`56.8 / 42.6 / 25.5%`), `1,963 J` train / `2,305 J` eval (`16/20` on `2->3->3->4->3->5->1`, `359` timeouts).
+  * `70399` (`1e-5` P2): **COMPLETED** in `36:41:53` (`step_3000`). Late rollouts: `40.4%` acc (`53.1 / 42.0 / 26.2%`), `1,437 J` train / `2,015 J` eval (`9/20` on `2->3->3->4->3->3->3->3->1`, `345` timeouts, `2/20` eval timeouts).
+  * `70401` (`5e-5` P2): Completed/nearing `step_3000` (~35h). Late rollouts (`2501–2821`): `42.0%` acc (`53.6 / 42.5 / 28.9%`), `1,245 J` train / `1,520 J` eval (`14/20` on `2->3->3->4->3->3->(3)->1`, `260` timeouts).
+  * `70402` (`06_eval_checkpoints`): Entered `DependencyNeverSatisfied` due to `70397` timeout; cancelled in favor of Phase 14.
+
+### Diagnostic Root-Cause Findings
+1. **$\lambda_J$ Scale Was 5–20× Too Weak Under Single-GPU Joules + Flat Failure Penalty:** Because single-GPU calibration lowered per-action Joules 3–4× (`RET_VEC` ≈ `163 J`) and failed rollouts pay `0 J` (flat `-0.10`), even `5e-5` only charged `0.42 × 163 × 5e-5 = 0.0034` expected reward per extra `RET_VEC`. Since `workers.generate_query_for_vector_search` uses `prev_searches` as a taboo list and appends 5 new docs per call, repeating `3` 4–6× bought +1–2% recall and genuinely maximized the reward we gave it—explaining why **all three runs converged to 86–95% multi-hop (`1,245–1,963 J`) with zero dataset differentiation** and OOD 15-step timeouts from 30–40-doc router prompts.
+2. **Negative Correct-Return Hazard at High $\lambda_J$:** Under linear `1.0 - λ·J`, pushing $\lambda_J \ge 3\text{e-4}$ allows expensive *correct* trajectories to drop below `-0.10` (worse than failing) and falsely trigger `is_timeout = (raw_r <= -0.20)` in `grpo_loss`.
+
+---
+
+## Phase 14 (v14): Energy-Discounted SMDP Causal Returns & Recalibrated 3-$\lambda_J$ Pareto Sweep
+
+### Motivation & Code Changes (`05_train_grpo.py`, `05b_train_grpo_zero.py`, `hpc/run_05_train_grpo.sbatch`)
+1. **Energy-Discounted SMDP Return-to-Go:** Replaced linear subtraction `1.0 - λ·J` with exponential energy discounting (the physical-energy analog of SMDP continuous-time discounting, $\gamma_k = e^{-\lambda J_k}$):
+   $$G_{i,t} = \exp\!\left(-\lambda_J \sum_{k=t}^{T_i - 1} J_{i,k}\right) = e^{-\lambda_J J_{i,t}}\, G_{i,t+1} \in (0, 1]$$
+   * Keeps flat `-0.10` on honest failures (`-0.25` on timeouts) so multi-hop/decomposition exploration is never punished on misses.
+   * Provably preserves correctness dominance ($G_{i,t} > 0 > -0.10$) and strict monotonicity ($\partial G/\partial J < 0$, zero floor saturation) for all $\lambda_J > 0$, while maintaining exact Bellman separability (sunk energy $J_{<t}$ drops out and absorbed solved trajectories equal $e^0 = 1.0$).
+2. **Timeout Classification Guard:** Updated `grpo_loss` to `is_timeout = (not is_corr) and (raw_r <= -0.20)`.
+3. **Wall-Time Safety Margin:** Raised `#SBATCH --time` in `hpc/run_05_train_grpo.sbatch` from `48:00:00` to `60:00:00` (cluster max `72h`) to eliminate late Stage 2 timeouts.
+4. **Shared Stage 1 Warm-Start:** All three Stage 2 runs resume from the identical low-penalty Stage 1 checkpoint (`models/thrifty-rag-pub-2e6-p1/step_1000`), preserving HotpotQA multi-hop/decomposition warmth, cleanly isolating $\lambda_J$ as the sole Stage 2 independent variable, and saving 36 GPU-hours.
+
+### Recalibrated $\lambda_J$ Spread (Analytical Break-Evens on Single-GPU `cost_table.json`)
+* **Low (`1.0e-4`):** High-accuracy multi-hop (`IRCoT` `~550 J` beats both `[2->1]` and 8-step `3`-spam on Hotpot & NQ; hard-query Decompose still scores `+0.70` vs `-0.10`).
+* **Medium (`3.0e-4`):** Adaptive sweet spot (`[2->1]` wins on SQuAD, `IRCoT` wins on NQ and hard Hotpot bridge queries, `3`-spam crushed).
+* **High (`1.8e-3`):** Thrifty operating point (`+0.17` advantage for `[2->0]` `~140 J` on easy queries, `[2->1]`/`[3->1]` on harder ones, zero `[0]` cowardice).
+
+### Launch Commands (Shared Stage 1 → 3-Point Stage 2 Pareto Sweep + Final Eval)
+```bash
+# 1. Low Penalty / High-Accuracy Multi-Hop (lambda = 1.0e-4)
+JOB_LOW=$(sbatch --parsable hpc/run_05_train_grpo.sbatch \
+  --run_name thrifty-rag-v14-smdp-1e4-p2 \
+  --output_dir models/thrifty-rag-v14-smdp-1e4-p2 \
+  --resume_from models/thrifty-rag-pub-2e6-p1/step_1000 \
+  --datasets hotpot,squad,nq \
+  --joule_lambda 1.0e-4 \
+  --learning_rate 1.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --start_step 1000 \
+  --total_steps 3000 \
+  --save_steps 1500,2000,2500,3000 \
+  --no-force-trajectory \
+  --use-action-mask \
+  --seed 42)
+
+# 2. Medium Penalty / Adaptive Sweet Spot (lambda = 3.0e-4)
+JOB_MED=$(sbatch --parsable hpc/run_05_train_grpo.sbatch \
+  --run_name thrifty-rag-v14-smdp-3e4-p2 \
+  --output_dir models/thrifty-rag-v14-smdp-3e4-p2 \
+  --resume_from models/thrifty-rag-pub-2e6-p1/step_1000 \
+  --datasets hotpot,squad,nq \
+  --joule_lambda 3.0e-4 \
+  --learning_rate 1.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --start_step 1000 \
+  --total_steps 3000 \
+  --save_steps 1500,2000,2500,3000 \
+  --no-force-trajectory \
+  --use-action-mask \
+  --seed 42)
+
+# 3. High Penalty / Thrifty Operating Point (lambda = 1.8e-3)
+JOB_HIGH=$(sbatch --parsable hpc/run_05_train_grpo.sbatch \
+  --run_name thrifty-rag-v14-smdp-18e4-p2 \
+  --output_dir models/thrifty-rag-v14-smdp-18e4-p2 \
+  --resume_from models/thrifty-rag-pub-2e6-p1/step_1000 \
+  --datasets hotpot,squad,nq \
+  --joule_lambda 1.8e-3 \
+  --learning_rate 1.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.0015 \
+  --gradient_accum 8 \
+  --start_step 1000 \
+  --total_steps 3000 \
+  --save_steps 1500,2000,2500,3000 \
+  --no-force-trajectory \
+  --use-action-mask \
+  --seed 42)
+
+# 4. Final Live-CodeCarbon N=200 Pareto Evaluation (depends on all 3 Stage 2 runs)
+sbatch --time=36:00:00 --dependency=afterok:${JOB_LOW}:${JOB_MED}:${JOB_HIGH} \
+  hpc/run_06_eval_checkpoints.sbatch \
+  --datasets hotpot squad nq \
+  --num_samples 200 \
+  --seed 42 \
+  --use-action-mask \
+  --output_json results/eval_thrifty_rag_v14_pareto.json \
+  --checkpoints \
+    models/thrifty-rag-pub-2e6-p1/step_1000 \
+    models/thrifty-rag-v14-smdp-1e4-p2/step_2000 \
+    models/thrifty-rag-v14-smdp-1e4-p2/step_3000 \
+    models/thrifty-rag-v14-smdp-1e4-p2/best \
+    models/thrifty-rag-v14-smdp-3e4-p2/step_2000 \
+    models/thrifty-rag-v14-smdp-3e4-p2/step_3000 \
+    models/thrifty-rag-v14-smdp-3e4-p2/best \
+    models/thrifty-rag-v14-smdp-18e4-p2/step_2000 \
+    models/thrifty-rag-v14-smdp-18e4-p2/step_3000 \
+    models/thrifty-rag-v14-smdp-18e4-p2/best
+```

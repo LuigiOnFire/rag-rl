@@ -102,13 +102,13 @@ def compute_reward(final_state, ground_truth, question, format_valid, joule_lamb
     if not final_answer or status not in ("SOLVED", "FAILED"):
         return -0.25, False
 
-    total_joules = float(final_state.get("total_joules", 0.0))
-    joule_penalty = total_joules * joule_lambda
+    total_joules = max(0.0, float(final_state.get("total_joules", 0.0)))
     final_answer = final_state.get("answer") or ""
     is_correct, reason = _judge.judge(final_answer, ground_truth, question)
 
     if is_correct:
-        reward = 1.0 - joule_penalty
+        # Energy-discounted SMDP terminal return: strictly in (0, 1] for all lambda > 0, J >= 0
+        reward = math.exp(-joule_lambda * total_joules)
         return reward, True
     else:
         # Equal flat penalty for all failures: prevents cowardice incentive
@@ -122,9 +122,9 @@ def compute_causal_returns(
     joule_lambda: float,
 ) -> List[float]:
     """
-    Computes Bellman causal return-to-go G_{i,t} for each step t in a trajectory.
-    For solved trajectories, G_{i,t} = 1.0 - joule_lambda * sum_{k=t}^{T-1} J_{i,k},
-    stripping out sunk energy costs J_{<t} incurred prior to step t.
+    Computes Energy-Discounted SMDP Bellman causal return-to-go G_{i,t} for each step t.
+    For solved trajectories, G_{i,t} = exp(-joule_lambda * sum_{k=t}^{T-1} J_{i,k}) = prod_{k=t}^{T-1} exp(-lambda * J_{i,k}),
+    stripping out sunk energy costs J_{<t} while preserving strict positivity (0, 1] and monotonicity.
     """
     n_steps = len(traj)
     if n_steps == 0:
@@ -135,8 +135,8 @@ def compute_causal_returns(
     returns = [0.0] * n_steps
     remaining_joules = 0.0
     for t in range(n_steps - 1, -1, -1):
-        remaining_joules += float(traj[t].get("step_joules", 0.0))
-        returns[t] = 1.0 - joule_lambda * remaining_joules
+        remaining_joules += max(0.0, float(traj[t].get("step_joules", 0.0)))
+        returns[t] = math.exp(-joule_lambda * remaining_joules)
     return returns
 
 
@@ -511,7 +511,7 @@ def grpo_loss(
             continue
         traj_norm = float(len(traj))
 
-        is_timeout = (raw_r <= -0.20)
+        is_timeout = (not is_corr) and (raw_r <= -0.20)
         in_subquery_loop = False
 
         for step_data, adv_val in zip(traj, step_advs):

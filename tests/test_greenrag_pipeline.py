@@ -658,15 +658,36 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertNotIn("SFT_MODEL_PATH", zero_text)
         ast.parse(zero_text)
 
-        # 2. Verify Bellman causal returns strip sunk energy vs uniform-return ablation
+        # 2. Verify Energy-Discounted SMDP Bellman causal returns strip sunk energy,
+        #    preserve strict positivity in (0, 1], and satisfy exact multiplicative recursion
+        import math
         traj = [{"step_joules": 300.0}, {"step_joules": 500.0}]
-        returns = grpo_mod.compute_causal_returns(traj, root_reward=0.92, is_correct=True, joule_lambda=1e-4)
-        self.assertAlmostEqual(returns[0], 1.0 - 1e-4 * 800.0)
-        self.assertAlmostEqual(returns[1], 1.0 - 1e-4 * 500.0)
+        returns = grpo_mod.compute_causal_returns(traj, root_reward=math.exp(-1e-4 * 800.0), is_correct=True, joule_lambda=1e-4)
+        self.assertAlmostEqual(returns[0], math.exp(-1e-4 * 800.0))
+        self.assertAlmostEqual(returns[1], math.exp(-1e-4 * 500.0))
+        self.assertAlmostEqual(returns[0], math.exp(-1e-4 * 300.0) * returns[1])
+
+        # High-lambda / high-energy correctness dominance: reward stays strictly in (0, 1] > -0.10
+        r_high, ok_high = grpo_mod.compute_reward(
+            {"answer": "Paris", "status": "SOLVED", "total_joules": 5000.0},
+            ground_truth="Paris",
+            question="What is the capital of France?",
+            format_valid=True,
+            joule_lambda=1.8e-3,
+        )
+        self.assertTrue(ok_high)
+        self.assertGreater(r_high, 0.0)
+        self.assertAlmostEqual(r_high, math.exp(-1.8e-3 * 5000.0))
+
+        # Verify GRPO-Zero stays in sync on energy-discounted causal returns
+        zero_mod = _load_script_module("scripts/05b_train_grpo_zero.py", "train_grpo_zero_mod")
+        z_returns = zero_mod.compute_causal_returns(traj, root_reward=math.exp(-1e-4 * 800.0), is_correct=True, joule_lambda=1e-4)
+        self.assertAlmostEqual(z_returns[0], returns[0])
+        self.assertAlmostEqual(z_returns[1], returns[1])
 
         adv_uniform, all_ok = grpo_mod.compute_step_advantages(
             trajectories=[traj, [{"step_joules": 200.0}]],
-            rewards=[0.92, 0.98],
+            rewards=[math.exp(-1e-4 * 800.0), math.exp(-1e-4 * 200.0)],
             correct_flags=[True, True],
             joule_lambda=1e-4,
             no_force_trajectory=True,
