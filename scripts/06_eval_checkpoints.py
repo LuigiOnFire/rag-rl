@@ -40,8 +40,10 @@ from src.env.retriever import GlobalRetriever
 from src.env.engine import GreenEngine, corpus_type_for_dataset
 from src.env.cost_table import get_router_decision_joules
 from src.agent import actions
+from src.agent.actions import build_action_mask, get_valid_action_mask
 from src.agent.prompts import format_state_for_prompt
 from src.oracle.judge import SoftJudge
+from src.rl.grpo_core import KVCachedRouterSession, get_action_token_tensor
 
 SFT_MODEL_PATH     = "models/green-rag-sft-v1"
 # Director backbone is explicitly decoupled from Ollama's SLM_MODEL worker env var.
@@ -134,64 +136,8 @@ def is_abstention(prediction: str) -> bool:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# ACTION MASKING & ROLLOUTS
+# ACTION MASKING & KV-CACHED ROLLOUTS (shared via src.agent.actions & src.rl.grpo_core)
 # ──────────────────────────────────────────────────────────────────────────────
-
-def get_action_token_tensor(tokenizer, device) -> torch.Tensor:
-    global _ACTION_TOKEN_TENSOR
-    if _ACTION_TOKEN_TENSOR is None or _ACTION_TOKEN_TENSOR.device != device:
-        token_ids = [
-            tokenizer.encode(str(a), add_special_tokens=False)[-1]
-            for a in range(9)
-        ]
-        _ACTION_TOKEN_TENSOR = torch.tensor(token_ids, dtype=torch.long, device=device)
-    return _ACTION_TOKEN_TENSOR
-
-
-def get_valid_action_mask(state: GreenState, device: torch.device) -> torch.Tensor:
-    mask = torch.zeros(9, dtype=torch.bool, device=device)
-    history = state.get("history", [])
-    subqueries = state.get("subqueries", [])
-    active_sq = get_active_subquery(state)
-
-    if not history:
-        mask[[0, 1, 2, 3, 4, 5, 6, 7]] = True
-        return mask
-
-    last_act = history[-1].get("action_id")
-
-    if active_sq is not None:
-        if last_act in (6, 7, 0, 1):
-            mask[[2, 3]] = True
-        elif last_act in (2, 3):
-            mask[[0, 1, 4, 5]] = True
-        else:
-            mask[[0, 1]] = True
-        return mask
-
-    if len(subqueries) > 0 and active_sq is None:
-        mask[[0, 1]] = True
-        return mask
-
-    if last_act in (2, 3):
-        mask[[0, 1, 2, 3, 4, 5, 6]] = True
-    elif last_act in (4, 5):
-        mask[[0, 1, 2, 3]] = True
-    else:
-        mask[[0, 1, 2, 3, 4, 5]] = True
-
-    return mask
-
-
-def build_action_mask(
-    state: GreenState,
-    device: torch.device,
-    use_action_mask: bool = False,
-) -> torch.Tensor:
-    if use_action_mask:
-        return get_valid_action_mask(state, device)
-    return torch.ones(9, dtype=torch.bool, device=device)
-
 
 def greedy_action(
     model,
@@ -199,10 +145,14 @@ def greedy_action(
     prompt: str,
     valid_mask: torch.Tensor,
     device: torch.device,
+    kv_session: Optional[KVCachedRouterSession] = None,
 ) -> int:
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
     with torch.no_grad():
-        logits = model(**inputs, logits_to_keep=1).logits[0, -1, :]
+        if kv_session is not None:
+            logits = kv_session.forward_last_logits(prompt)
+        else:
+            inputs = tokenizer(prompt, return_tensors="pt").to(device)
+            logits = model(**inputs, logits_to_keep=1, use_cache=False).logits[0, -1, :]
         action_tokens = get_action_token_tensor(tokenizer, logits.device)
         action_logits = logits[action_tokens].float()
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
@@ -217,37 +167,58 @@ def rollout_greedy(
     initial_state: GreenState,
     device: torch.device,
     use_action_mask: bool = False,
+    use_kv_cache: bool = True,
 ) -> Tuple[List[int], GreenState, bool]:
     model.eval()
     state = copy.deepcopy(initial_state)
     state["router_joules"] = 0.0
     action_ids = []
     format_valid = False
-    offline_router_j = get_router_decision_joules() if engine.offline_energy else 0.0
+    kv_session = KVCachedRouterSession(model, tokenizer, device, use_kv_cache=use_kv_cache)
+    prev_doc_count = len(state.get("documents", []))
 
-    for _ in range(MAX_STEPS_PER_TRAJ):
-        prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
-        valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
-        if torch.cuda.is_available() and not engine.offline_energy:
-            torch.cuda.synchronize()
-        with engine.track_energy("ROUTER_DECISION") as router_metrics:
-            action_id = greedy_action(model, tokenizer, prompt, valid_mask, device)
+    try:
+        for step_i in range(MAX_STEPS_PER_TRAJ):
+            prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
+            valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
+            cur_doc_count = len(state.get("documents", []))
+            new_docs = max(0, cur_doc_count - prev_doc_count)
+            prev_doc_count = cur_doc_count
+
             if torch.cuda.is_available() and not engine.offline_energy:
                 torch.cuda.synchronize()
-        router_step_j = offline_router_j if engine.offline_energy else float(router_metrics.get("cost", 0.0))
-        state["router_joules"] = float(state.get("router_joules", 0.0)) + router_step_j
-        state["total_joules"] = float(state.get("total_joules", 0.0)) + router_step_j
-        action_ids.append(action_id)
+            with engine.track_energy("ROUTER_DECISION") as router_metrics:
+                action_id = greedy_action(
+                    model, tokenizer, prompt, valid_mask, device, kv_session=kv_session
+                )
+                if torch.cuda.is_available() and not engine.offline_energy:
+                    torch.cuda.synchronize()
 
-        try:
-            state = engine.step(state, action_id)
-            format_valid = True
-        except Exception as exc:
-            logger.warning("Engine step error: %s", exc)
-            break
+            if engine.offline_energy:
+                router_step_j = get_router_decision_joules(
+                    new_docs=new_docs,
+                    total_docs=cur_doc_count,
+                    step_i=step_i,
+                    kv_cached=use_kv_cache,
+                )
+            else:
+                router_step_j = float(router_metrics.get("cost", 0.0))
 
-        if state.get("status") in ("SOLVED", "FAILED"):
-            break
+            state["router_joules"] = float(state.get("router_joules", 0.0)) + router_step_j
+            state["total_joules"] = float(state.get("total_joules", 0.0)) + router_step_j
+            action_ids.append(action_id)
+
+            try:
+                state = engine.step(state, action_id)
+                format_valid = True
+            except Exception as exc:
+                logger.warning("Engine step error: %s", exc)
+                break
+
+            if state.get("status") in ("SOLVED", "FAILED"):
+                break
+    finally:
+        kv_session.reset()
 
     return action_ids, state, format_valid
 
@@ -470,6 +441,7 @@ def evaluate_policy(
     fixed_policy_type: Optional[str] = None,
     ref_2_1_records: Optional[List[Dict[str, Any]]] = None,
     use_action_mask: bool = False,
+    use_kv_cache: bool = True,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
@@ -495,7 +467,13 @@ def evaluate_policy(
             )
         else:
             action_ids, final_state, format_valid = rollout_greedy(
-                model, tokenizer, engine, init_state, device, use_action_mask=use_action_mask
+                model,
+                tokenizer,
+                engine,
+                init_state,
+                device,
+                use_action_mask=use_action_mask,
+                use_kv_cache=use_kv_cache,
             )
         q_latency = time.perf_counter() - t_q0
 
@@ -757,7 +735,14 @@ def main():
         "--no_action_mask",
         dest="use_action_mask",
         action="store_false",
-        help="Disable subquery state-machine action masking (default)",
+        help="Disable structural execution action masking (default)",
+    )
+    parser.add_argument(
+        "--no-kv-cache",
+        "--no_kv_cache",
+        dest="no_kv_cache",
+        action="store_true",
+        help="Disable prefix KV-cache reuse during greedy router rollouts",
     )
     args = parser.parse_args()
 
@@ -954,6 +939,7 @@ def main():
                     tokenizer=tokenizer,
                     ref_2_1_records=ref_2_1_records,
                     use_action_mask=args.use_action_mask,
+                    use_kv_cache=not args.no_kv_cache,
                 )
                 all_summaries.append(res_sft)
                 all_per_query[f"{ds}::SFT (step_0)"] = rec_sft
@@ -990,6 +976,7 @@ def main():
                     tokenizer=tokenizer,
                     ref_2_1_records=ref_2_1_records,
                     use_action_mask=args.use_action_mask,
+                    use_kv_cache=not args.no_kv_cache,
                 )
                 all_summaries.append(res)
                 all_per_query[f"{ds}::{label}"] = rec

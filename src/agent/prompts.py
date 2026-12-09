@@ -1,90 +1,102 @@
-from typing import Any, Dict
+import re
+from typing import Any, Dict, List
+
+_ADDED_DOCS_RE = re.compile(r"Added\s+(\d+)\s+unique\s+docs", re.IGNORECASE)
+
+
+def _infer_added_docs_count(item: Dict[str, Any]) -> int:
+    """Return how many unique docs were appended to state['documents'] by this step."""
+    if "added_docs_count" in item and item["added_docs_count"] is not None:
+        return max(0, int(item["added_docs_count"]))
+    obs = str(item.get("observation") or "")
+    match = _ADDED_DOCS_RE.search(obs)
+    if match:
+        return max(0, int(match.group(1)))
+    return 0
+
+
+def format_initial_prompt(question: str, max_steps: int = 15) -> str:
+    """
+    Static prefix emitted ONCE at Step 0 so prefix KV-caching can reuse it across all
+    subsequent steps of an episode without re-prefilling the action menu or goal.
+    """
+    return (
+        f"Goal: {question}\n"
+        f"Max Steps: {max_steps}\n\n"
+        "AVAILABLE ACTIONS (output only the action ID 0-7):\n"
+        "[0] GEN_SLM - Answer the active query or main question with the small LLM (cheap; best when facts are explicit in context).\n"
+        "[1] GEN_LLM - Answer the active query or main question with the large LLM (strong synthesis and extraction).\n"
+        "[2] RET_KEY - Keyword BM25 search via SLM query (cheap; best for exact entities, names, or dates).\n"
+        "[3] RET_VEC - Dense vector search via LLM query (strong semantic/conceptual recall).\n"
+        "[4] RSN_SLM - Brief reasoning pass with the small LLM to identify missing facts and plan next step.\n"
+        "[5] RSN_LLM - Deep reasoning pass with the large LLM to form a multi-hop strategy.\n"
+        "[6] DECOMPOSE_LLM - Break a multi-hop question into ordered sub-questions.\n"
+        "[7] DECOMPOSE_W_REASONING - Perform deep reasoning, then decompose into ordered sub-questions.\n\n"
+        "Trajectory:\n"
+        f"[Step 1/{max_steps}]"
+    )
+
 
 def format_state_for_prompt(state: Dict[str, Any], max_steps: int = 15) -> str:
     """
-    Reconstructs the exact input prompt from the saved state dictionary.
-    Includes DOCUMENTS/CONTEXT and explicit step horizon tracking so the model 
-    can see both its information state and remaining action budget.
+    Append-only state serialization for lossless multi-turn KV-cache reuse.
+
+    Invariant:
+      For any episode trajectory s_0 -> s_1 -> ... -> s_t,
+      `format_state_for_prompt(s_k) + " Action: "` is a STRICT string prefix of
+      `format_state_for_prompt(s_{k+1}) + " Action: "`.
+
+    Every retrieved document is emitted in full exactly ONCE on the step it was
+    retrieved (zero document truncation, zero redundant re-prefill with KV-caching).
     """
-    history = state.get('history', [])
-    current_step = len(history) + 1
-    steps_remaining = max(0, max_steps - len(history))
+    question = state.get("question", "Unknown")
+    history: List[Dict[str, Any]] = state.get("history", []) or []
+    documents: List[Dict[str, Any]] = state.get("documents", []) or []
+    subqueries: List[Dict[str, Any]] = state.get("subqueries", []) or []
 
-    # 1. Header
-    prompt = f"Goal: {state.get('question', 'Unknown')}\n"
-    prompt += f"Status: {state.get('status', 'SOLVING')}\n"
-    prompt += f"Step: {current_step}/{max_steps} (Steps Remaining: {steps_remaining})\n"
-    prompt += f"Strategy (Long-term path to answer the Goal): {state.get('strategy', 'None')}\n"
-    prompt += f"Plan (Short-term immediate next steps): {state.get('plan', 'None')}\n\n"
-    
-    # 2. History
-    prompt += "History:\n"
-    if not history:
-        prompt += "(None)\n"
-    else:
-        for idx, item in enumerate(history):
-            a_name = item.get('action_name', 'Unknown')
-            obs = item.get('observation', '')
-            arg = item.get('argument', '')
-            arg_str = f"({arg})" if arg else ""
-            prompt += f"- [Step {idx+1}] Action: {a_name}{arg_str} | Result: {obs}\n"
-            
-    prompt += "\n"
+    parts: List[str] = [format_initial_prompt(question, max_steps=max_steps)]
+    doc_cursor = 0
 
-    documents = state.get('documents', [])
-    if documents:
-        prompt += "CONTEXT (Retrieved Documents):\n"
-        for i, doc in enumerate(documents):
-            title = doc.get('title', 'Unknown')
-            content = doc.get('content', '')
-            # Limit content length to prevent context overflow if needed
-            prompt += f"[{i+1}] {title}: {content}\n"
-        prompt += "\n"
-    
-    # 3. Sub-Tasks (Plan Order)
-    subqueries = state.get('subqueries', [])
-    prompt += "Sub-Tasks (in order):\n"
-    if not subqueries:
-        prompt += "(None)\n"
-    else:
-        for sub in subqueries:
-            status_tag = f"[{sub.get('status', 'PENDING')}]"
-            prompt += f"{status_tag} {sub['question']}\n"
+    for idx, item in enumerate(history):
+        action_id = item.get("action_id", "")
+        obs = str(item.get("observation") or "").strip()
 
-    prompt += "\n"
-    
-    prompt += f"""
-AVAILABLE ACTIONS:
-Type only the corresponding action ID (0-8).
-------------------
-[0] GEN_SLM (Answer Question with Small LLM)
-   - Usage: Answer the main query or the current active subquery cost-efficiently with a smaller language model.
+        step_lines = [f" Action: {action_id}"]
+        if obs:
+            step_lines.append(f"Observation: {obs}")
 
-[1] GEN_LLM (Answer Question with Large LLM)
-   - Usage: Answer the main query or the current active subquery with the large language model.
+        added_count = _infer_added_docs_count(item)
+        if added_count > 0 and doc_cursor < len(documents):
+            new_slice = documents[doc_cursor : doc_cursor + added_count]
+            if new_slice:
+                step_lines.append(f"New Documents ({len(new_slice)}):")
+                for doc in new_slice:
+                    doc_cursor += 1
+                    title = doc.get("title", "Unknown")
+                    content = doc.get("content", "")
+                    step_lines.append(f"[{doc_cursor}] {title}: {content}")
 
-[2] RET_KEY (Keyword Search)
-   - Usage: Prompt an SLM to generate a search term to find specific facts, names, or dates.
+        next_step = idx + 2
+        step_lines.append(f"[Step {next_step}/{max_steps}]")
+        parts.append("\n".join(step_lines))
 
-[3] RET_VEC (Dense/Concept Search)
-   - Usage: Prompt an LLM to generate a search term to find explanations or broader concepts.
+    # Fallback: if a synthetic/legacy state had pre-populated docs not accounted for in history,
+    # append them once at the current step so no context is ever silently dropped.
+    if doc_cursor < len(documents):
+        extra_lines = []
+        remaining = documents[doc_cursor:]
+        extra_lines.append(f"\nContext Documents ({len(remaining)}):")
+        for doc in remaining:
+            doc_cursor += 1
+            title = doc.get("title", "Unknown")
+            content = doc.get("content", "")
+            extra_lines.append(f"[{doc_cursor}] {title}: {content}")
+        parts.append("\n".join(extra_lines))
 
-[4] RSN_SLM (Reasoning Pass with Small LLM)
-   - Usage: Think briefly about what is missing and choose the next action.
+    # If inside a decomposition plan, remind the router of the currently active sub-task
+    # (only appended on the current step header? Wait: keep strict prefix property by
+    # relying on Observation from DEC_LLM / Sub-query answered, which already prints the
+    # ordered sub-tasks and each completed sub-answer monotonically!)
+    _ = subqueries
 
-[5] RSN_LLM (Reasoning Pass with Large LLM)
-   - Usage: Think more deeply to determine the best next action or strategy.
-
-[6] DECOMPOSE_LLM (Decompose into Sub-Tasks)
-   - Usage: Break down a multi-hop query into a list of simpler questions.
-
-[7] DECOMPOSE_W_REASONING (Decompose with Reasoning)
-   - Usage: Perform a deep reasoning trace, then decompose into sub-questions.
-
-[8] FAIL (Abort)
-   - Usage: Use this to abort the current task if it is unsolvable.
-------------------
-Current Step: {current_step}/{max_steps} (Steps Remaining: {steps_remaining})
-"""
-    
-    return prompt
+    return "".join(parts)

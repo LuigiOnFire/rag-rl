@@ -763,3 +763,54 @@ sbatch --time=36:00:00 --dependency=afterok:${JOB_LOW}:${JOB_MED}:${JOB_HIGH} \
     models/thrifty-rag-v14-smdp-18e4-p2/step_3000 \
     models/thrifty-rag-v14-smdp-18e4-p2/best
 ```
+
+### Phase 14b Follow-Up: Narrowing the Adaptive Cliff & Unlocking `[2 -> 0]` (Jobs `71322`–`71324`)
+* **Phase 14a Mid-Run Findings (`71194`–`71196`):**
+  * `71195` (`3.0e-4`, completed in `9h 08m`) and `71196` (`1.8e-3`, step `2645/3000`) both converged to `100% [2 -> 1]` (`268.8 J`, `0%` multi-hop, `0–3` timeouts). `3.0e-4` was just past the multi-hop phase-transition cliff, while `1.8e-3` remained below the `[2 -> 0]` break-even under $e^{-\lambda E}$ and inherited Stage 1's pruned `<4%` `2 -> 0` prior.
+  * `71194` (`1.0e-4`, step `1746/3000`) confirmed genuine **query-/dataset-aware routing** during transition (`step 1700`: Hotpot `6/10` MH > NQ `2/4` MH > SQuAD `1/6` MH, matching `70401/best` @ step `1750`), but is still climbing toward `3 -> 3 -> 3` spam.
+* **Proactive Follow-Up Jobs Submitted (replacing `71197`):**
+  * **`71322` (`thrifty-rag-v14-smdp-18e5-p2`, $\lambda_J = 1.8\text{e-4}$ from `2e6-p1/step_1000`):** Splits the exact `[1.0e-4, 3.0e-4]` cliff so IRCoT wins on Hotpot/NQ while `[2 -> 1]` wins on SQuAD and `3`-spam loses on all 3 datasets (`save_steps=1500,1750,2000,2500,3000`).
+  * **`71323` (`thrifty-rag-v14-smdp-4e3-sft`, $\lambda_J = 4.0\text{e-3}$ from `models/green-rag-sft-v1`, steps `0 -> 2000`):** True ultra-thrifty point where `[2 -> 0]` (`~140 J`) beats `[2 -> 1]` on SQuAD and easy queries while keeping `[0]` Direct SLM strictly negative (zero cowardice), starting from SFT so `2 -> 0` has live exploration probability.
+  * **`71324` (`06_eval_checkpoints`, `36h`, `afterok:71194:71322:71323`):** Evaluates all 7 static baselines + SFT + 9 checkpoints across the full spectrum (`4e3-sft/step_2000,best`, `3e4-p2/step_3000`, `18e5-p2/step_2000,3000,best`, `1e4-p2/step_2000,3000`, `5e5-p2/best`) into `results/eval_thrifty_rag_v14_pareto.json`.
+* **Completed `71324` Live-CodeCarbon `N=600` (`200 × 3`) Macro-Average Summary:**
+  * Static baselines (`0 J` router): `[2->0]` `21.83% @ 110.7 J` | `[2->1]` `36.00% @ 292.9 J` | `[3->1]` `36.33% @ 398.5 J` | **Fixed IRCoT** `41.17% (F1 48.55%) @ 677.2 J` | Fixed Decompose `34.50% @ 6,816.9 J` | Offline Optimal `57.67% @ 360.6 J`.
+  * Learned policies (incl. live router J): `4.0e-3/step_2000` `24.67% @ 198.5 J (rtr 60 J)` | `3.0e-4/step_3000` `36.17% @ 316.9 J (rtr 62 J)` | `1.8e-4/step_2000` `36.50% @ 351.8 J (rtr 67 J)` | `1.8e-4/best` **`43.00% (EM 39.83%, F1 50.13%) @ 1,652.2 J (rtr 426 J)`** | `1.0e-4/step_3000` **`43.67% (F1 51.12%) @ 1,874.3 J (rtr 461 J)`**.
+  * **Key diagnosis:** Learned multi-hop policies beat Fixed IRCoT on all 3 datasets (`+1.83%` to `+2.50%` macro Acc), but live router energy exploded from `30 J/step` (2-step) to `65 J/step` (7-step) due to full re-prefill of 30+ docs on every turn while offline `cost_table.json` priced steps flat—creating a gap between `352 J` and `1,652 J`.
+
+---
+
+## Phase 15 (v15): Append-Only KV-Cache Router, Context-Length-Aware Offline Energy, 3-Invariant Mask & Unified GRPO-Zero / GRPO-SFT Core
+
+### Architecture & Code Refactors
+1. **Append-Only Lossless Prompt + Prefix KV-Cache Reuse (`src/agent/prompts.py`, `src/rl/grpo_core.py`, `scripts/06_eval_checkpoints.py`):**
+   * Rewrote `format_state_for_prompt` as a strict append-only multi-turn serialization (action menu + `Goal` emitted once; each retrieved document emitted in full exactly once on the step it was added) paired with token-prefix-verified `KVCachedRouterSession` (`past_key_values` reuse). Preserves 100% of retrieved evidence while eliminating quadratic multi-step router re-prefill (~2–2.6× lower multi-hop router energy).
+2. **Context-Length-Aware Offline Energy (`src/env/cost_table.py`, `src/env/engine.py`):**
+   * Scaled offline worker prefill energy above the 5-doc calibration baseline (`+2.5%/doc` LLM, `+1.5%/doc` SLM) and KV-cached router step energy (`0.35 + 0.34*new_docs + 0.025*total_docs`), calibrated directly from `71324`'s live single-GPU telemetry.
+3. **Minimal 3-Invariant Execution Mask (`src/agent/actions.py`):**
+   * Consolidated the 3 duplicated copies into `src/agent/actions.py` and simplified to 3 structural invariants (plan completion `[0,1]`, no plan-overwrite `{6,7}`, no deterministic `4/5 -> 4/5` no-ops; action `8` reserved/masked).
+4. **Unified GRPO Core (`src/rl/grpo_core.py`):**
+   * Unified `05_train_grpo.py` (SFT warm-start) and `05b_train_grpo_zero.py` (SFT-free base Instruct) on one shared engine so GRPO-Zero vs. GRPO-SFT ablations are guaranteed bit-for-bit identical in reward, energy model, mask, KL, LR schedule, and eval metrics.
+
+### Launch Plan: Compute-Matched 3,000-Step GRPO-Zero Smoke Test (`hpc/run_05b_train_grpo_zero.sbatch`)
+```bash
+# GRPO-Zero Smoke Test (3,000 steps = Stage 1 + Stage 2 compute budget, 3B Director + KV-Cache)
+sbatch hpc/run_05b_train_grpo_zero.sbatch \
+  --run_name thrifty-rag-v15-grpo-zero-25e5 \
+  --output_dir models/thrifty-rag-v15-grpo-zero-25e5 \
+  --datasets hotpot,squad,nq \
+  --joule_lambda 2.5e-4 \
+  --learning_rate 2.5e-6 \
+  --min_lr 5.0e-7 \
+  --warmup_updates 12 \
+  --kl_coef 0.001 \
+  --gradient_accum 8 \
+  --start_step 0 \
+  --total_steps 3000 \
+  --save_steps 500,1000,1500,2000,2500,3000 \
+  --no-force-trajectory \
+  --use-action-mask \
+  --seed 42
+```
+*(Note: Once the GRPO-Zero smoke test confirms healthy learning on the append-only prompt format, re-run `hpc/run_03_train_sft.sbatch --latest-run-only` (~30 min on existing `02_generate` trajectories) to produce an append-only SFT adapter for the matched GRPO-SFT ablation.)*
+
+

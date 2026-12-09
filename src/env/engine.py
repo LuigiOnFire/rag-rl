@@ -114,6 +114,7 @@ class GreenEngine:
         # Execute the action using the engine function
         # We don't use the obs or argument for generation
         obs = ""
+        added_docs_count = 0
 
         logging.debug(f"Attempting Action ID {action_id} on State with status: {new_state['status']}")
 
@@ -146,14 +147,16 @@ class GreenEngine:
                             new_state['subqueries'][i]['answer'] = answer
                             new_state['subqueries'][i]['status'] = "ANSWERED"
                             break
-                    obs = f"Sub-query answered: {answer}"
+                    new_subquery = get_active_subquery(new_state)
+                    if new_subquery is not None:
+                        obs = f"Sub-query answered: {answer} | Next sub-task: {new_subquery['question']}"
+                        new_q_text = new_subquery['question']
+                    else:
+                        obs = f"Sub-query answered: {answer} | All sub-tasks answered; synthesize final answer."
+                        new_q_text = "None"
                     logging.debug(f"Updated active subquery with answer: {answer}")
                     trace_logger.debug(f"Sub-query answered:\nQ: {current_active['question']}\nA: {answer}")
                     trace_logger.debug(f"This is the state of all subqueries after answering:\n" + "\n".join([f"{sub['question']} - {sub['status']}" for sub in new_state['subqueries']]))
-                    
-                    new_subquery = get_active_subquery(new_state)
-                    new_q_text = new_subquery['question'] if new_subquery else "None"
-
                     trace_logger.debug(f"If we look for active query now we get: {new_q_text}")
 
                 else:
@@ -205,6 +208,7 @@ class GreenEngine:
 
                 # 4. Update State with ONLY the unique docs
                 target_doc_list.extend(unique_docs)
+                added_docs_count = len(unique_docs)
                 
                 search_type = "Keyword Search" if action_id == actions.ACTION_RET_KEY else "Vector Search"
                 obs = f"[{search_type} executed for: '{argument}'] Found {len(formatted_docs)} docs. Added {len(unique_docs)} unique docs to context."
@@ -283,7 +287,12 @@ class GreenEngine:
         # History and Cost Update
         step_cost = metrics['cost']
         if self.offline_energy:
-            step_joules = get_offline_step_joules(state.get("dataset", "hotpot"), action_id)
+            pre_num_docs = len(state.get("documents", []))
+            step_joules = get_offline_step_joules(
+                state.get("dataset", "hotpot"),
+                action_id,
+                num_docs=pre_num_docs,
+            )
             new_state["total_joules"] = float(state.get("total_joules", 0.0)) + step_joules
             step_cost = step_joules
         
@@ -298,7 +307,8 @@ class GreenEngine:
             cost=step_cost,
             input_state_size=actual_input_size, 
             output_state_size=actual_output_size,
-            duration_seconds=action_duration   
+            duration_seconds=action_duration,
+            added_docs_count=added_docs_count,
         ))
 
         logging.debug(f"Before Step End: New State status: {new_state['status']}, action: {action_id}, observation: {obs}")

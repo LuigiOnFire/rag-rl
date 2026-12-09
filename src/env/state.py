@@ -11,7 +11,7 @@ class SubQuery(TypedDict):
     status: Literal["PENDING", "ACTIVE", "ANSWERED", "FAILED"]
     answer: Optional[str]        # The extracted fact (e.g., "Shirley Temple")
 
-class GreenHistoryItem(TypedDict):
+class GreenHistoryItem(TypedDict, total=False):
     """Lightweight history item (No pre_state recursion)."""
     action_id: int
     action_name: str    # "RET_KEY"
@@ -21,6 +21,7 @@ class GreenHistoryItem(TypedDict):
     input_state_size: int
     output_state_size: int
     duration_seconds: float
+    added_docs_count: int  # Number of unique docs appended to state['documents'] by this step
 
 class GreenState(TypedDict):
     # 1. High Level

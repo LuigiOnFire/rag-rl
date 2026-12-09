@@ -213,24 +213,90 @@ def reload_cost_table(path: str = COST_TABLE_PATH) -> Tuple[Dict[str, Dict[int, 
         return {}, {}
 
 
-def get_router_decision_joules(cost_table_path: str = COST_TABLE_PATH) -> float:
+# Context-length prefill scaling calibrated from live single-GPU CodeCarbon telemetry (Job 71324):
+# - 01c_calibrate.py calibrates worker actions at ~5 documents in state['documents'].
+# - Ollama workers re-prefill all accumulated documents on every call (+12.5% per 5 extra docs for 32B LLM,
+#   +7.5% per 5 extra docs for 3B SLM).
+# - Router/Director (Qwen2.5-3B) prefills base_j (~16.2 J) at Step 0; with KV-cache reuse, subsequent
+#   turns pay incremental new-doc prefill + small attention growth over total cached docs.
+BASELINE_CALIBRATED_DOCS = 5
+WORKER_LLM_PER_DOC_SCALE = 0.025
+WORKER_SLM_PER_DOC_SCALE = 0.015
+ROUTER_PER_NEW_DOC_RATIO = 0.34
+ROUTER_KV_STEP_BASE_RATIO = 0.35
+ROUTER_KV_CACHE_ATTN_RATIO = 0.025
+
+_CONTEXT_LLM_ACTIONS = {
+    actions.ACTION_GEN_LLM,
+    actions.ACTION_RET_VEC,
+    actions.ACTION_RSN_LLM,
+}
+_CONTEXT_SLM_ACTIONS = {
+    actions.ACTION_GEN_SLM,
+    actions.ACTION_RET_KEY,
+    actions.ACTION_RSN_SLM,
+}
+
+
+def get_router_decision_joules(
+    cost_table_path: str = COST_TABLE_PATH,
+    new_docs: int = 0,
+    total_docs: int = 0,
+    step_i: int = 0,
+    kv_cached: bool = True,
+) -> float:
     """
     Return the calibrated per-decision energy cost (Joules) of a single Director/Router
-    forward pass (Qwen/Qwen2.5-3B-Instruct, logits_to_keep=1), or 0.0 if not yet calibrated.
+    forward pass, scaled for accumulated document context:
+      - Step 0 (0 docs): returns base calibrated `router_decision` (~16.2 J on L40S).
+      - Step > 0 with KV-cache reuse (`kv_cached=True`): incremental new-doc prefill +
+        small attention overhead over total cached docs.
+      - Uncached (`kv_cached=False`): full re-prefill scaling with `total_docs`.
     """
     reload_cost_table(cost_table_path)
     val = _CACHE.get("router_decision")
-    return float(val) if val is not None else DEFAULT_ROUTER_DECISION_JOULES
+    base_j = float(val) if val is not None else DEFAULT_ROUTER_DECISION_JOULES
+    if base_j <= 0.0:
+        return 0.0
+
+    new_d = max(0, int(new_docs))
+    tot_d = max(0, int(total_docs))
+
+    if step_i <= 0 and new_d == 0 and tot_d == 0:
+        return base_j
+
+    if kv_cached and step_i > 0:
+        mult = (
+            ROUTER_KV_STEP_BASE_RATIO
+            + ROUTER_PER_NEW_DOC_RATIO * new_d
+            + ROUTER_KV_CACHE_ATTN_RATIO * tot_d
+        )
+        return base_j * mult
+
+    return base_j * (1.0 + ROUTER_PER_NEW_DOC_RATIO * tot_d)
 
 
-def get_offline_step_joules(dataset: str, action_id: int, cost_table_path: str = COST_TABLE_PATH) -> float:
+def get_offline_step_joules(
+    dataset: str,
+    action_id: int,
+    cost_table_path: str = COST_TABLE_PATH,
+    num_docs: int = 0,
+) -> float:
     ds_key = normalize_dataset_key(dataset)
     cal_datasets, cal_default = reload_cost_table(cost_table_path)
 
     if ds_key in cal_datasets and action_id in cal_datasets[ds_key]:
-        return float(cal_datasets[ds_key][action_id])
-    if action_id in cal_default:
-        return float(cal_default[action_id])
+        base_j = float(cal_datasets[ds_key][action_id])
+    elif action_id in cal_default:
+        base_j = float(cal_default[action_id])
+    else:
+        table = LEGACY_OFFLINE_ACTION_JOULES.get(ds_key, DEFAULT_ACTION_JOULES)
+        base_j = float(table.get(action_id, 0.0))
 
-    table = LEGACY_OFFLINE_ACTION_JOULES.get(ds_key, DEFAULT_ACTION_JOULES)
-    return float(table.get(action_id, 0.0))
+    extra_docs = max(0, int(num_docs) - BASELINE_CALIBRATED_DOCS)
+    if extra_docs > 0:
+        if action_id in _CONTEXT_LLM_ACTIONS:
+            return base_j * (1.0 + WORKER_LLM_PER_DOC_SCALE * extra_docs)
+        if action_id in _CONTEXT_SLM_ACTIONS:
+            return base_j * (1.0 + WORKER_SLM_PER_DOC_SCALE * extra_docs)
+    return base_j

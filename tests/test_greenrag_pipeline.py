@@ -168,7 +168,11 @@ def _ensure_stub_modules():
             "Tensor": _FakeTensor,
             "tensor": lambda data, dtype=None, device="cpu": _FakeTensor(data, dtype=dtype, device=device),
             "zeros": lambda n, dtype=None, device="cpu": _FakeTensor([False] * n if dtype is bool else [0.0] * n, dtype=dtype, device=device),
-            "ones": lambda n, dtype=None, device="cpu": _FakeTensor([True] * n if dtype is bool else [1.0] * n, dtype=dtype, device=device),
+            "ones": lambda n, dtype=None, device="cpu": (
+                _FakeTensor([[1] * n[1] for _ in range(n[0])], dtype=dtype, device=device)
+                if isinstance(n, tuple)
+                else _FakeTensor([True] * n if dtype is bool else [1.0] * n, dtype=dtype, device=device)
+            ),
             "all": lambda t: all(t.data),
             "argmax": lambda t: _FakeTensor(max(range(len(t.data)), key=lambda i: t.data[i])),
             "softmax": _softmax,
@@ -784,6 +788,151 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertAlmostEqual(summary["mean_joules"], 175.0)
         self.assertEqual(recs[0]["oracle_selected_policy"], "Direct SLM")
         self.assertEqual(recs[1]["oracle_selected_policy"], "Fixed [3->1]")
+
+    def test_minimal_three_invariant_action_mask(self):
+        from src.agent import actions
+        from src.env.state import create_initial_state
+
+        def _as_list(t):
+            return t.tolist() if hasattr(t, "tolist") else list(t.data)
+
+        # Step 0: actions 0-7 valid, reserved FAIL (8) masked
+        st0 = create_initial_state("Compare A and B")
+        m0 = _as_list(actions.get_valid_action_mask(st0, "cpu"))
+        self.assertEqual(m0, [True, True, True, True, True, True, True, True, False])
+
+        # Non-decomposed after retrieval: DEC_RSN (7) is allowed (no arbitrary ban)
+        st_ret = dict(st0, history=[{"action_id": actions.ACTION_RET_KEY}])
+        m_ret = _as_list(actions.get_valid_action_mask(st_ret, "cpu"))
+        self.assertTrue(m_ret[actions.ACTION_DEC_RSN])
+        self.assertFalse(m_ret[actions.ACTION_FAIL])
+
+        # Invariant 3: After reasoning (4/5), consecutive reasoning (4/5) masked; retrieval (2/3) & decompose (6/7) valid
+        st_rsn = dict(st0, history=[{"action_id": actions.ACTION_RSN_LLM}])
+        m_rsn = _as_list(actions.get_valid_action_mask(st_rsn, "cpu"))
+        self.assertFalse(m_rsn[actions.ACTION_RSN_SLM])
+        self.assertFalse(m_rsn[actions.ACTION_RSN_LLM])
+        self.assertTrue(m_rsn[actions.ACTION_RET_VEC])
+        self.assertTrue(m_rsn[actions.ACTION_DEC_LLM])
+
+        # Invariant 2: Active subquery plan masks plan-overwrite (6, 7) but still allows follow-up retrieval after reasoning
+        st_sq = dict(
+            st0,
+            subqueries=[{"id": 0, "question": "What is A?", "status": "ACTIVE", "answer": None}],
+            history=[{"action_id": actions.ACTION_DEC_LLM}, {"action_id": actions.ACTION_RET_KEY}, {"action_id": actions.ACTION_RSN_SLM}],
+        )
+        m_sq = _as_list(actions.get_valid_action_mask(st_sq, "cpu"))
+        self.assertFalse(m_sq[actions.ACTION_DEC_LLM])
+        self.assertFalse(m_sq[actions.ACTION_DEC_RSN])
+        self.assertFalse(m_sq[actions.ACTION_RSN_SLM])
+        self.assertTrue(m_sq[actions.ACTION_RET_VEC])  # follow-up retrieval allowed!
+        self.assertTrue(m_sq[actions.ACTION_GEN_LLM])
+
+        # Invariant 1: All subqueries ANSWERED -> only [0, 1] synthesis valid
+        st_done = dict(
+            st0,
+            subqueries=[{"id": 0, "question": "What is A?", "status": "ANSWERED", "answer": "Alpha"}],
+            history=[{"action_id": actions.ACTION_GEN_LLM}],
+        )
+        m_done = _as_list(actions.get_valid_action_mask(st_done, "cpu"))
+        self.assertEqual(m_done, [True, True, False, False, False, False, False, False, False])
+
+    def test_append_only_prompt_prefix_and_kv_cache_reuse(self):
+        import torch
+        from src.agent import actions
+        from src.agent.prompts import format_state_for_prompt
+        from src.env.state import create_initial_state
+        from src.rl.grpo_core import KVCachedRouterSession
+
+        s0 = create_initial_state("Who directed the film starring Actor X?")
+        p0 = format_state_for_prompt(s0, max_steps=15) + " Action: "
+
+        s1 = dict(
+            s0,
+            documents=[{"title": "Doc1", "content": "Full paragraph one with detail.", "relevance": "UNKNOWN"}],
+            history=[{
+                "action_id": actions.ACTION_RET_KEY,
+                "action_name": "RET_KEY",
+                "observation": "[Keyword Search] Found 1 docs. Added 1 unique docs to context.",
+                "added_docs_count": 1,
+            }],
+        )
+        p1 = format_state_for_prompt(s1, max_steps=15) + " Action: "
+
+        s2 = dict(
+            s1,
+            history=s1["history"] + [{
+                "action_id": actions.ACTION_RSN_SLM,
+                "action_name": "RSN_SLM",
+                "observation": "Generated plan: search director of Film Y.",
+                "added_docs_count": 0,
+            }],
+        )
+        p2 = format_state_for_prompt(s2, max_steps=15) + " Action: "
+
+        # Strict prefix invariant across every step and full lossless document content
+        self.assertTrue(p1.startswith(p0))
+        self.assertTrue(p2.startswith(p1))
+        self.assertIn("Full paragraph one with detail.", p1)
+        self.assertEqual(p2.count("Full paragraph one with detail."), 1)  # emitted once, never duplicated
+
+        # Verify KVCachedRouterSession reuses prefix cache and passes only delta tokens on Step 1+
+        seen_lens = []
+
+        class _CharTokenizer:
+            def __call__(self, text, return_tensors="pt"):
+                return {"input_ids": [[ord(c) for c in text]]}
+
+        class _DummyCacheModel:
+            def __call__(self, input_ids, attention_mask=None, past_key_values=None, use_cache=True, logits_to_keep=1):
+                raw = input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids.data
+                seq_len = len(raw[0]) if raw and isinstance(raw[0], list) else len(raw)
+                seen_lens.append((seq_len, past_key_values is not None))
+                row = torch.tensor([0.1] * 9)
+                class _Logits:
+                    def __getitem__(self, idx):
+                        return row
+                return types.SimpleNamespace(logits=_Logits(), past_key_values=("cached_kv",))
+
+        sess = KVCachedRouterSession(_DummyCacheModel(), _CharTokenizer(), "cpu", use_kv_cache=True)
+        sess.forward_last_logits(p0)
+        sess.forward_last_logits(p1)
+        sess.forward_last_logits(p2)
+
+        self.assertEqual(sess.cache_misses, 1)
+        self.assertEqual(sess.cache_hits, 2)
+        self.assertEqual(seen_lens[0], (len(p0), False))
+        self.assertEqual(seen_lens[1], (len(p1) - len(p0), True))
+        self.assertEqual(seen_lens[2], (len(p2) - len(p1), True))
+
+    def test_context_length_aware_offline_energy_scaling(self):
+        from src.agent import actions
+        from src.env import cost_table
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cal_path = os.path.join(tmp, "cost_table.json")
+            custom = {
+                "datasets": {"hotpot": {"1": 200.0, "2": 50.0, "3": 150.0}},
+                "default": {"1": 200.0, "2": 50.0, "3": 150.0},
+                "router_decision": 16.0,
+            }
+            with open(cal_path, "w", encoding="utf-8") as f:
+                json.dump(custom, f)
+            cost_table.reload_cost_table(cal_path)
+
+            # Worker scaling: flat at <=5 docs, scales upward above 5 docs
+            j_base = cost_table.get_offline_step_joules("hotpot", actions.ACTION_GEN_LLM, cal_path, num_docs=5)
+            j_20 = cost_table.get_offline_step_joules("hotpot", actions.ACTION_GEN_LLM, cal_path, num_docs=20)
+            self.assertAlmostEqual(j_base, 200.0)
+            self.assertGreater(j_20, j_base)
+
+            # Router scaling: KV-cached reasoning step (0 new docs) is much cheaper than uncached re-prefill
+            r_step0 = cost_table.get_router_decision_joules(cal_path, new_docs=0, total_docs=0, step_i=0, kv_cached=True)
+            r_cached_rsn = cost_table.get_router_decision_joules(cal_path, new_docs=0, total_docs=10, step_i=2, kv_cached=True)
+            r_uncached_rsn = cost_table.get_router_decision_joules(cal_path, new_docs=0, total_docs=10, step_i=2, kv_cached=False)
+            self.assertAlmostEqual(r_step0, 16.0)
+            self.assertLess(r_cached_rsn, r_uncached_rsn)
+
 
 
 if __name__ == "__main__":
