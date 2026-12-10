@@ -57,6 +57,41 @@ slm_worker = LLMWorker(SLM_NAME)
 llm_worker = LLMWorker(LLM_NAME)
 
 
+_REFUSAL_SUBSTRINGS = (
+    "no relevant information",
+    "cannot determine",
+    "not provided in the context",
+    "not mentioned in the context",
+    "insufficient information",
+    "unable to answer",
+    "unable to determine",
+    "i don't know",
+    "i do not know",
+    "does not contain enough information",
+)
+_REFUSAL_EXACT = {"", "none", "null", "n/a", "na", "unknown"}
+
+
+def _is_refusal_answer(answer: Any) -> bool:
+    """Return True if an extracted sub-answer is empty or a refusal/non-answer."""
+    if not answer:
+        return True
+    norm = re.sub(r"[^a-z0-9\s'/]", "", str(answer).strip().lower()).strip()
+    if norm in _REFUSAL_EXACT:
+        return True
+    return any(phrase in norm for phrase in _REFUSAL_SUBSTRINGS)
+
+
+def _format_resolved_subtasks(state: GreenState) -> str:
+    """Compact bullet list of answered, non-refusal sub-tasks for bridge-entity resolution."""
+    lines = []
+    for i, sq in enumerate(state.get("subqueries", [])):
+        ans = sq.get("answer")
+        if sq.get("status") == "ANSWERED" and not _is_refusal_answer(ans):
+            lines.append(f"- #{i + 1}: {sq['question']} -> {str(ans).strip()}")
+    return "\n".join(lines)
+
+
 def _brain_context(state: GreenState, task_focus: str) -> str:
     """Render the agent's current strategy and plan with task-specific guidance."""
     strategy = state.get('strategy', 'None')
@@ -109,24 +144,34 @@ def generate_answer(state: GreenState, use_llm: bool = False) -> Tuple[str, Dict
     else:
         question_text = active_sub_query['question']
 
-    # 1. Gather Sub-Task History (Q&A)
-    # --------------------------------
-    # This creates a log of what the agent has already solved.
+    # 1. Gather Sub-Task History (Q&A), filtering out empty/refusal sub-answers
+    # -------------------------------------------------------------------------
     history_parts = []
     for i, sq in enumerate(state.get('subqueries', [])):
-        # Only include answered queries to avoid confusing the model
-        if sq.get('status') == "ANSWERED" and sq.get('answer'):
-            history_parts.append(f"Sub-question {i+1}: {sq['question']}")
+        # Only include valid answered sub-queries so failed hops do not poison synthesis
+        if sq.get('status') == "ANSWERED" and not _is_refusal_answer(sq.get('answer')):
+            history_parts.append(f"Sub-question #{i+1}: {sq['question']}")
             history_parts.append(f"Answer: {sq['answer']}\n")
     qa_section = "\n".join(history_parts)
 
     # 2. Gather Relevant Documents (Facts)
     # ------------------------------------
-    # Collect docs from the main state
+    # Collect docs from the main state. For intermediate sub-queries, prefer docs
+    # retrieved specifically for the active sub-query (plus pre-plan docs) to avoid
+    # cross-subquery distraction; fall back to all docs if none match.
     all_docs = state.get('documents', [])
-    
+    if is_subquery:
+        active_id = active_sub_query.get('id')
+        scoped_docs = [
+            d for d in all_docs
+            if d.get('subquery_id') in (active_id, None)
+        ]
+        candidate_docs = scoped_docs if scoped_docs else all_docs
+    else:
+        candidate_docs = all_docs
+
     doc_parts = []
-    for doc in all_docs:
+    for doc in candidate_docs:
         # Leniency: Include UNKNOWN (ungraded) or RELEVANT docs
         # We explicitly exclude IRRELEVANT docs to save context window
         if doc.get('relevance', 'UNKNOWN') in ["RELEVANT", "UNKNOWN"]:
@@ -240,8 +285,22 @@ def generate_query_for_keyword_search(state: GreenState, use_llm: bool = False) 
             f"{search_bullets}\n"
         )
 
+    # 3b. Format Resolved Sub-Tasks for bridge-entity substitution (active only when decomposed)
+    resolved_subtasks = _format_resolved_subtasks(state)
+    resolved_subtasks_str = (
+        f"Resolved Sub-Tasks (use these discovered facts to resolve references like #1):\n"
+        f"{resolved_subtasks}\n"
+        if resolved_subtasks
+        else ""
+    )
+
     # 4. Build Dynamic Constraints
     constraints = ["Keep it under 10 words.", "Focus on key terms."]
+    if resolved_subtasks_str:
+        constraints.append(
+            "If the Question references an earlier sub-task (e.g., #1 or a missing entity), "
+            "substitute the resolved entity directly into your search query."
+        )
     if known_info_str:
         constraints.append("Do not search for concepts already covered by the pages found.")
     if prev_searches_str:
@@ -258,7 +317,7 @@ Question: "{active_query}"
 
 {_brain_context(state, "Keyword search query")}
 
-{known_info_str}
+{resolved_subtasks_str}{known_info_str}
 {prev_searches_str}
 Constraint: {constraint_text}
 
@@ -299,8 +358,22 @@ def generate_query_for_vector_search(state: GreenState, use_llm: bool = False) -
             f"{search_bullets}\n"
         )
 
+    # 3b. Format Resolved Sub-Tasks for bridge-entity substitution (active only when decomposed)
+    resolved_subtasks = _format_resolved_subtasks(state)
+    resolved_subtasks_str = (
+        f"Resolved Sub-Tasks (use these discovered facts to resolve references like #1):\n"
+        f"{resolved_subtasks}\n"
+        if resolved_subtasks
+        else ""
+    )
+
     # 4. Build Dynamic Constraints
     constraints = ["Keep it under 10 words.", "Focus on key terms."]
+    if resolved_subtasks_str:
+        constraints.append(
+            "If the Question references an earlier sub-task (e.g., #1 or a missing entity), "
+            "substitute the resolved entity directly into your search query."
+        )
     if known_info_str:
         constraints.append("Do not search for concepts already covered by the pages found.")
     if prev_searches_str:
@@ -316,7 +389,7 @@ Question: "{active_query}"
 
 {_brain_context(state, "Vector search query")}
 
-{known_info_str}
+{resolved_subtasks_str}{known_info_str}
 {prev_searches_str}
 Constraint: {constraint_text}
 
@@ -510,14 +583,25 @@ def generate_plan(state: GreenState, reasoning_mode: bool = False) -> Tuple[str,
         context_str = "No external documents found. Rely on internal knowledge."
     
     # 2. Build the Dynamic Prompt
+    context_guidance = (
+        "IMPORTANT: Review the Context above first. Do NOT create sub-questions for facts "
+        "already answered in the Context — only ask for the remaining missing information.\n"
+        if found_docs
+        else ""
+    )
     base_prompt = (
         "You are an expert AI search planner.\n"
         f"Main Question: {question}\n"
         f"{_brain_context(state, 'Decomposition planning')}\n"
         f"Context:\n{context_str}\n\n"
-        "Task: Break down the Main Question into 2-4 simple, independent search queries."
-        "CRITICAL: Every sub-query must be fully self-contained. NEVER use pronouns (he, she, it, they). "
-        "Always repeat the specific names or entities involved."
+        f"{context_guidance}"
+        "Task: Break down the Main Question into the MINIMUM number of simple search sub-questions needed "
+        "(typically 2; use 1 if the question is already single-hop; NEVER more than 3).\n"
+        "RULES:\n"
+        "- For bridge questions where a later hop depends on an earlier answer, reference the earlier answer with #1 (or #2), "
+        "e.g.: 1. Who directed the film Inception? / 2. What is the nationality of #1?\n"
+        "- For comparison questions, write 2 clean parallel sub-questions (one per entity).\n"
+        "- NEVER use vague pronouns (he, she, it, they); always name the specific entity or use #1."
     )
 
     if reasoning_mode:

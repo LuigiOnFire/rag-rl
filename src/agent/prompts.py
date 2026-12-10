@@ -24,16 +24,16 @@ def format_initial_prompt(question: str, max_steps: int = 15) -> str:
         f"Goal: {question}\n"
         f"Max Steps: {max_steps}\n\n"
         "AVAILABLE ACTIONS (output only the action ID 0-7):\n"
-        "[0] GEN_SLM - Answer the active query or main question with the small LLM (cheap; best when facts are explicit in context).\n"
-        "[1] GEN_LLM - Answer the active query or main question with the large LLM (strong synthesis and extraction).\n"
-        "[2] RET_KEY - Keyword BM25 search via SLM query (cheap; best for exact entities, names, or dates).\n"
-        "[3] RET_VEC - Dense vector search via LLM query (strong semantic/conceptual recall).\n"
+        "[0] GEN_SLM - Answer the active sub-task or main question with the small LLM (cheap; best when facts are explicit in context).\n"
+        "[1] GEN_LLM - Answer the active sub-task or main question with the large LLM (strong synthesis and extraction).\n"
+        "[2] RET_KEY - Keyword BM25 search via SLM query for the active sub-task or main question (cheap; best for exact entities, names, or dates).\n"
+        "[3] RET_VEC - Dense vector search via LLM query for the active sub-task or main question (strong semantic/conceptual recall).\n"
         "[4] RSN_SLM - Brief reasoning pass with the small LLM to identify missing facts and plan next step.\n"
         "[5] RSN_LLM - Deep reasoning pass with the large LLM to form a multi-hop strategy.\n"
-        "[6] DECOMPOSE_LLM - Break a multi-hop question into ordered sub-questions.\n"
-        "[7] DECOMPOSE_W_REASONING - Perform deep reasoning, then decompose into ordered sub-questions.\n\n"
+        "[6] DECOMPOSE_LLM - Break a multi-hop question into 1-3 ordered, bridge-aware sub-tasks.\n"
+        "[7] DECOMPOSE_W_REASONING - Perform deep reasoning, then break into 1-3 ordered, bridge-aware sub-tasks.\n\n"
         "Trajectory:\n"
-        f"[Step 1/{max_steps}]"
+        f"[Step 1/{max_steps} | Docs: 0]"
     )
 
 
@@ -77,7 +77,11 @@ def format_state_for_prompt(state: Dict[str, Any], max_steps: int = 15) -> str:
                     step_lines.append(f"[{doc_cursor}] {title}: {content}")
 
         next_step = idx + 2
-        step_lines.append(f"[Step {next_step}/{max_steps}]")
+        cue = str(item.get("step_subtask_cue") or "").strip()
+        if cue:
+            step_lines.append(f"[Step {next_step}/{max_steps} | Docs: {doc_cursor} | {cue}]")
+        else:
+            step_lines.append(f"[Step {next_step}/{max_steps} | Docs: {doc_cursor}]")
         parts.append("\n".join(step_lines))
 
     # Fallback: if a synthetic/legacy state had pre-populated docs not accounted for in history,

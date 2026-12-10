@@ -1,9 +1,10 @@
 from typing import List, Literal, TypedDict, Optional, Any
 
-class Document(TypedDict):
+class Document(TypedDict, total=False):
     title: str
     content: str
     relevance: Literal["UNKNOWN", "RELEVANT", "IRRELEVANT"]
+    subquery_id: Optional[int]
 
 class SubQuery(TypedDict):
     id: int
@@ -22,6 +23,7 @@ class GreenHistoryItem(TypedDict, total=False):
     output_state_size: int
     duration_seconds: float
     added_docs_count: int  # Number of unique docs appended to state['documents'] by this step
+    step_subtask_cue: str  # Frozen monotonic sub-task header cue emitted for the NEXT step prompt
 
 class GreenState(TypedDict):
     # 1. High Level

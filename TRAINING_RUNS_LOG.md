@@ -792,11 +792,16 @@ sbatch --time=36:00:00 --dependency=afterok:${JOB_LOW}:${JOB_MED}:${JOB_HIGH} \
    * Unified `05_train_grpo.py` (SFT warm-start) and `05b_train_grpo_zero.py` (SFT-free base Instruct) on one shared engine so GRPO-Zero vs. GRPO-SFT ablations are guaranteed bit-for-bit identical in reward, energy model, mask, KL, LR schedule, and eval metrics.
 
 ### Launch Plan: Compute-Matched 3,000-Step GRPO-Zero Smoke Test (`hpc/run_05b_train_grpo_zero.sbatch`)
-* **Smoke Test v15a (`72167`, LM-head GRPO-Zero without zero-init head, `lr=2.5e-6`, `grad_accum=8`):** Ran 12h cleanly (confirming zero bugs in KV-cache, doc-scaled energy, and unified `grpo_core`), but base `Qwen2.5-3B-Instruct`'s LM head exhibited a `~90%` zero-shot prior for `[6] DECOMPOSE_LLM` (`3,400 J`, `35` steps/hr, `KL=0.011` at step 414).
-* **Smoke Test v15b (Ported Zero-Init 9-Action Linear Head + Horizon-Feasibility Mask from `origin/feat/grpo-zero-hyperparams` commits `4313ddf`/`6d70eb5`):**
-  * Replaces base LM-head token logits with a **zero-initialized 9-action linear head** (`action_head.pt`, `weight=0`, `bias=0`, exact uniform `1/8` start, bypassing the 152k LM head inside `KVCachedRouterSession`!), trained with differential head LR (`lr=1.0e-5`, `head_lr_mult=5.0` → `5.0e-5`, `min_lr=1.0e-6`, `grad_accum=4`, `clip_eps=0.2`, `temp=1.0`, KL vs exact uniform over valid actions) and horizon-feasibility masking (`steps_remaining <= unanswered + 1` → `[0, 1]`, `steps_remaining <= 2` → mask `[6, 7]`).
+* **Smoke Test v15a (`72167`, cancelled after 12h):** LM-head GRPO-Zero without zero-init head (`lr=2.5e-6`, `grad_accum=8`). Ran cleanly (confirming zero bugs in KV-cache, doc-scaled energy, and unified `grpo_core`), but base `Qwen2.5-3B-Instruct`'s LM head exhibited a `~90%` zero-shot prior for `[6] DECOMPOSE_LLM` (`3,400 J`, `35` steps/hr, `KL=0.011` at step 414).
+* **Smoke Test v15b (`72252`, commit `7e4c2f9`, PASSED at step `533 / 3,000`, `5h 46m`, then cancelled for Tier-1 Decompose upgrade):**
+  * Ported the **zero-initialized 9-action linear head** (`action_head.pt`, `weight=0`, `bias=0`, exact uniform `1/8` start, bypassing the 152k LM head inside `KVCachedRouterSession`) and full GRPO-Zero optimizer hyperparameters from `origin/feat/grpo-zero-hyperparams` (`6d70eb5`): `lr=1.0e-5`, `head_lr_mult=5.0` (`5.0e-5`), cosine → `min_lr=1.0e-6`, `warmup=5%` (`37` updates), `kl_coef=0.001` vs exact uniform over valid actions (decoupled on all-pass groups), `clip_eps=0.2`, `temp=1.0`, `G=4`, `grad_accum=4`, `AdamW(betas=(0.9,0.999))`, `max_norm=0.5`, LoRA `r=16, α=32`.
+  * **Verified results at step 533:** Throughput reached `~200 steps/hr` (`~16–18h` for 3,000 steps), train `Acc` jumped `25.2% → 46.0%`, `Mean J` dropped `2,621 J → 488–635 J`, `KL` stabilized at `0.50–0.56` (`70–80%` active groups), greedy eval broke out of early warmup loops (`15.00 → 2.65–3.70` steps, `best/` @ step 450: `Eval R=+0.1983`, `Acc=30.0%` (`hotpot=50%`, `nq=25%`), `521 J`, `75%` MH), and `step_500/action_head.pt` saved cleanly.
+* **v15c Upgrade (Before Launching Full 4-Point Sweep):**
+  * **Tier 1 Decomposition Fixes (`src/agent/workers.py`, `src/env/engine.py`, `src/env/state.py`):** Injected filtered `Resolved Sub-Tasks` into both `RET_KEY` and `RET_VEC` query generators for bridge-entity substitution (`#1`), updated `generate_plan` to emit minimal 1–3 bridge-aware sub-questions (capped at `<=3` in `engine.py`, skipping facts already in retrieved docs), filtered refusal sub-answers out of `### COMPLETED SUB-TASKS`, and tagged retrieved docs with `subquery_id` for focused sub-query extraction.
+  * **KV-Cache-Safe Step-Header State Cues (`src/agent/prompts.py`, `src/env/engine.py`):** Emitted frozen monotonic cues on each append-only step header (`[Step k/15 | Docs: N]` and `| Sub-task i/m: ...` / `| Sub-tasks: m/m done — synthesize final answer`) while preserving the 100% strict prefix KV-cache invariant (`23/23` unit tests passing).
+  * **Next Steps:** Run a 5-min 30-query HPC decomposition benchmark comparing `[6->3->5->1...]`, `[6->3->1...]`, and `[6->2->1...]`, re-calibrate `01c_calibrate.py` (~15 min), and launch the 4-point GRPO-Zero sweep (`8e-5`, `2.5e-4`, `1e-3`, `4e-3`) + append-only `03_train_sft`.
 ```bash
-# GRPO-Zero Smoke Test v15b (Zero-Init 9-Action Head + KV-Cache + Doc-Scaled Energy)
+# GRPO-Zero Smoke Test & Mid-Pareto Run v15b (Job 72252)
 sbatch hpc/run_05b_train_grpo_zero.sbatch \
   --run_name thrifty-rag-v15-grpo-zero-head-25e5 \
   --output_dir models/thrifty-rag-v15-grpo-zero-head-25e5 \
@@ -816,6 +821,6 @@ sbatch hpc/run_05b_train_grpo_zero.sbatch \
   --use-action-mask \
   --seed 42
 ```
-*(Note: Once the GRPO-Zero smoke test confirms healthy learning on the append-only prompt format, re-run `hpc/run_03_train_sft.sbatch --latest-run-only` (~30 min on existing `02_generate` trajectories) to produce an append-only SFT adapter for the matched GRPO-SFT ablation.)*
+*(Note: Once `72252` passes the step 300–500 green light, launch the remaining GRPO-Zero $\lambda_J$ points in parallel and run `hpc/run_03_train_sft.sbatch --latest-run-only` (~30 min on existing `02_generate` trajectories) to produce an append-only SFT adapter for the matched GRPO-SFT ablation.)*
 
 

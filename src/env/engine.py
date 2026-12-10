@@ -189,8 +189,9 @@ class GreenEngine:
                 # Update prev_searches in new_state
                 new_state['prev_searches'].append(argument)
                 
-                # Format & Update State
-                formatted_docs = self._format_docs(raw_docs)
+                # Format & Update State (tag docs with active subquery_id for focused sub-query extraction)
+                active_sq_id = active_subquery["id"] if active_subquery is not None else None
+                formatted_docs = self._format_docs(raw_docs, subquery_id=active_sq_id)
 
                 # 1. Determine which document list we are currently building
                 target_doc_list = new_state['documents']
@@ -252,18 +253,20 @@ class GreenEngine:
                 lines = subquery_text.strip().split('\n')
                 new_subs = []
 
-                for i, line in enumerate(lines):
+                for line in lines:
                     clean = line.strip().lstrip('1234567890.-* ')
                     if clean:
                         new_subs.append({
-                            "id": i,
+                            "id": len(new_subs),
                             "question": clean,
                             "status": "PENDING",
                             "answer": None
                         })
+                        if len(new_subs) >= 3:
+                            break
 
                 new_state['subqueries'] = new_subs
-                task_preview = "\n".join([f"{i}. {sub['question']}" for i, sub in enumerate(new_subs)])
+                task_preview = "\n".join([f"{i + 1}. {sub['question']}" for i, sub in enumerate(new_subs)])
                 if reasoning_text:
                     obs = f"Reasoning: {reasoning_text}\nDecomposed into {len(new_subs)} sub-tasks:\n{task_preview}"
                 else:
@@ -299,6 +302,20 @@ class GreenEngine:
         else: 
             new_state['total_joules'] += step_cost
 
+        step_subtask_cue = ""
+        if new_state.get("subqueries"):
+            total_sq = len(new_state["subqueries"])
+            next_active = get_active_subquery(new_state)
+            if next_active is not None:
+                pos = next(
+                    (idx + 1 for idx, sq in enumerate(new_state["subqueries"]) if sq.get("id") == next_active.get("id")),
+                    1,
+                )
+                q_preview = str(next_active.get("question", "")).strip().replace("\n", " ")[:120]
+                step_subtask_cue = f"Sub-task {pos}/{total_sq}: {q_preview}"
+            else:
+                step_subtask_cue = f"Sub-tasks: {total_sq}/{total_sq} done — synthesize final answer"
+
         new_state['history'].append(GreenHistoryItem(
             action_id=action_id,
             action_name=actions.get_action_name(action_id),
@@ -309,6 +326,7 @@ class GreenEngine:
             output_state_size=actual_output_size,
             duration_seconds=action_duration,
             added_docs_count=added_docs_count,
+            step_subtask_cue=step_subtask_cue,
         ))
 
         logging.debug(f"Before Step End: New State status: {new_state['status']}, action: {action_id}, observation: {obs}")
@@ -364,7 +382,7 @@ class GreenEngine:
 
     
     # Helper functions    
-    def _format_docs(self, raw_docs: list) -> list:
+    def _format_docs(self, raw_docs: list, subquery_id: Optional[int] = None) -> list:
         # Logic to splite Title: Content into dicts
         # Update State
         formatted_docs = []
@@ -373,7 +391,12 @@ class GreenEngine:
             parts = r.split(": ", 1)
             title = parts[0] if len(parts)>1 else "Unknown"
             content = parts[1] if len(parts)>1 else r
-            formatted_docs.append({"title": title, "content": content, "relevance": "UNKNOWN"})
+            formatted_docs.append({
+                "title": title,
+                "content": content,
+                "relevance": "UNKNOWN",
+                "subquery_id": subquery_id,
+            })
 
         return formatted_docs
 

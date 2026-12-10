@@ -950,6 +950,113 @@ class TestPipelineScripts(unittest.TestCase):
             self.assertAlmostEqual(r_step0, 16.0)
             self.assertLess(r_cached_rsn, r_uncached_rsn)
 
+    def test_tier1_decompose_bridge_handoff_doc_scoping_and_kv_cues(self):
+        from src.agent import actions, workers
+        from src.agent.prompts import format_state_for_prompt
+        from src.env.engine import GreenEngine
+        from src.env.state import create_initial_state
+
+        captured_prompts = []
+
+        class _FakeWorker:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def generate(self, prompt: str, system: str = "") -> str:
+                captured_prompts.append(prompt)
+                return self._responses.pop(0) if self._responses else "ok"
+
+        class _FakeRetriever:
+            def search_bm25(self, q, k=5):
+                return [f"BM25_{q}: Content for {q}"]
+
+            def search_dense(self, q, k=5):
+                return [f"Dense_{q}: Content for {q}"]
+
+        orig_llm = workers.llm_worker
+        orig_slm = workers.slm_worker
+        try:
+            # 1. Verify engine caps subqueries to 3, tags docs with subquery_id, and records monotonic cues
+            workers.llm_worker = _FakeWorker([
+                "1. Who directed Inception?\n2. What nationality is #1?\n3. Extra Q3?\n4. Extra Q4?",  # DEC_LLM
+                "Inception director",                    # RET_VEC subq 0
+                "Christopher Nolan",                     # GEN_LLM subq 0
+                "Christopher Nolan nationality",         # RET_VEC subq 1
+                "No relevant information found.",        # GEN_LLM subq 1 (refusal)
+                "Extra Q3 search",                       # RET_VEC subq 2
+                "British-American",                      # GEN_LLM subq 2
+                "British-American",                      # GEN_LLM final
+            ])
+            workers.slm_worker = _FakeWorker(["kw search"])
+
+            eng = GreenEngine(retriever=_FakeRetriever(), offline_energy=True)
+            s = create_initial_state("What nationality is the director of Inception?", dataset="hotpot")
+            prompts_seq = [format_state_for_prompt(s, max_steps=15) + " Action: "]
+
+            # Step 1: Decompose -> capped at 3 subqueries, sequential IDs 0,1,2
+            s = eng.step(s, actions.ACTION_DEC_LLM)
+            self.assertEqual(len(s["subqueries"]), 3)
+            self.assertEqual([sq["id"] for sq in s["subqueries"]], [0, 1, 2])
+            self.assertIn("Sub-task 1/3: Who directed Inception?", s["history"][-1]["step_subtask_cue"])
+            prompts_seq.append(format_state_for_prompt(s, max_steps=15) + " Action: ")
+            self.assertIn("[Step 2/15 | Docs: 0 | Sub-task 1/3: Who directed Inception?]", prompts_seq[-1])
+
+            # Step 2: Dense search for subq 0 -> tagged subquery_id=0
+            s = eng.step(s, actions.ACTION_RET_VEC)
+            self.assertEqual(s["documents"][-1]["subquery_id"], 0)
+            prompts_seq.append(format_state_for_prompt(s, max_steps=15) + " Action: ")
+            self.assertIn("[Step 3/15 | Docs: 1 | Sub-task 1/3: Who directed Inception?]", prompts_seq[-1])
+
+            # Step 3: Answer subq 0 -> advances to Sub-task 2/3
+            s = eng.step(s, actions.ACTION_GEN_LLM)
+            self.assertEqual(s["subqueries"][0]["answer"], "Christopher Nolan")
+            prompts_seq.append(format_state_for_prompt(s, max_steps=15) + " Action: ")
+            self.assertIn("[Step 4/15 | Docs: 1 | Sub-task 2/3: What nationality is #1?]", prompts_seq[-1])
+
+            # Step 4: Dense search for subq 1 -> prompt MUST include resolved #1 -> Christopher Nolan!
+            s = eng.step(s, actions.ACTION_RET_VEC)
+            vec_prompt_sub1 = captured_prompts[-1]
+            self.assertIn("Resolved Sub-Tasks", vec_prompt_sub1)
+            self.assertIn("Christopher Nolan", vec_prompt_sub1)
+            self.assertEqual(s["documents"][-1]["subquery_id"], 1)
+            prompts_seq.append(format_state_for_prompt(s, max_steps=15) + " Action: ")
+
+            # Step 5: Answer subq 1 with refusal -> subq 1 extraction prompt must scope to subq 1's doc (not subq 0's doc!)
+            s = eng.step(s, actions.ACTION_GEN_LLM)
+            ans_prompt_sub1 = captured_prompts[-1]
+            self.assertIn("Dense_Christopher Nolan nationality", ans_prompt_sub1)
+            self.assertNotIn("Dense_Inception director", ans_prompt_sub1)
+            prompts_seq.append(format_state_for_prompt(s, max_steps=15) + " Action: ")
+
+            # Step 6: Keyword search check on subq 2 -> resolved #1 present, refusal from #2 filtered out!
+            kw_q, _ = workers.generate_query_for_keyword_search(s, use_llm=False)
+            self.assertEqual(kw_q, "kw search")
+            kw_prompt_sub2 = captured_prompts[-1]
+            self.assertIn("Christopher Nolan", kw_prompt_sub2)
+            self.assertNotIn("No relevant information found", kw_prompt_sub2)
+
+            # Finish subq 2 and check final synthesis prompt sees ALL docs and filters refusal
+            s = eng.step(s, actions.ACTION_RET_VEC)
+            s = eng.step(s, actions.ACTION_GEN_LLM)
+            prompts_seq.append(format_state_for_prompt(s, max_steps=15) + " Action: ")
+            self.assertIn("Sub-tasks: 3/3 done", prompts_seq[-1])
+
+            s = eng.step(s, actions.ACTION_GEN_LLM)
+            final_prompt = captured_prompts[-1]
+            self.assertIn("Dense_Inception director", final_prompt)
+            self.assertIn("Dense_Christopher Nolan nationality", final_prompt)
+            self.assertIn("Christopher Nolan", final_prompt)
+            self.assertNotIn("No relevant information found", final_prompt)
+
+            # Strict prefix invariant must hold across EVERY single step of the decomposed episode!
+            for idx in range(1, len(prompts_seq)):
+                self.assertTrue(
+                    prompts_seq[idx].startswith(prompts_seq[idx - 1]),
+                    f"Prefix invariant broken between step {idx - 1} and {idx}",
+                )
+        finally:
+            workers.llm_worker = orig_llm
+            workers.slm_worker = orig_slm
 
 
 if __name__ == "__main__":
