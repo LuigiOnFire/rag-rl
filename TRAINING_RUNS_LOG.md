@@ -779,31 +779,36 @@ sbatch --time=36:00:00 --dependency=afterok:${JOB_LOW}:${JOB_MED}:${JOB_HIGH} \
 
 ---
 
-## Phase 15 (v15): Append-Only KV-Cache Router, Context-Length-Aware Offline Energy, 3-Invariant Mask & Unified GRPO-Zero / GRPO-SFT Core
+## Phase 15 (v15): Append-Only KV-Cache Router, Context-Length-Aware Offline Energy, Minimal Structural Mask & Unified GRPO-Zero / GRPO-SFT Core
 
 ### Architecture & Code Refactors
 1. **Append-Only Lossless Prompt + Prefix KV-Cache Reuse (`src/agent/prompts.py`, `src/rl/grpo_core.py`, `scripts/06_eval_checkpoints.py`):**
    * Rewrote `format_state_for_prompt` as a strict append-only multi-turn serialization (action menu + `Goal` emitted once; each retrieved document emitted in full exactly once on the step it was added) paired with token-prefix-verified `KVCachedRouterSession` (`past_key_values` reuse). Preserves 100% of retrieved evidence while eliminating quadratic multi-step router re-prefill (~2–2.6× lower multi-hop router energy).
 2. **Context-Length-Aware Offline Energy (`src/env/cost_table.py`, `src/env/engine.py`):**
    * Scaled offline worker prefill energy above the 5-doc calibration baseline (`+2.5%/doc` LLM, `+1.5%/doc` SLM) and KV-cached router step energy (`0.35 + 0.34*new_docs + 0.025*total_docs`), calibrated directly from `71324`'s live single-GPU telemetry.
-3. **Minimal 3-Invariant Execution Mask (`src/agent/actions.py`):**
-   * Consolidated the 3 duplicated copies into `src/agent/actions.py` and simplified to 3 structural invariants (plan completion `[0,1]`, no plan-overwrite `{6,7}`, no deterministic `4/5 -> 4/5` no-ops; action `8` reserved/masked).
+3. **Minimal Structural & Horizon Execution Mask (`src/agent/actions.py`):**
+   * Consolidated the 3 duplicated copies into `src/agent/actions.py` and trimmed it to 4 minimal rules: (1) mask reserved `8` (`FAIL`), (2) force `[0, 1]` when `steps_remaining <= unanswered_subqueries + 1`, (3) mask `[6, 7]` when `steps_remaining <= 2`, and (4) mask `[6, 7]` while an active subquery plan exists (prevents overwriting `state["subqueries"]`). Post-subquery reasoning and `4 -> 5` / `5 -> 4` reasoning escalation remain fully unlocked.
 4. **Unified GRPO Core (`src/rl/grpo_core.py`):**
    * Unified `05_train_grpo.py` (SFT warm-start) and `05b_train_grpo_zero.py` (SFT-free base Instruct) on one shared engine so GRPO-Zero vs. GRPO-SFT ablations are guaranteed bit-for-bit identical in reward, energy model, mask, KL, LR schedule, and eval metrics.
 
 ### Launch Plan: Compute-Matched 3,000-Step GRPO-Zero Smoke Test (`hpc/run_05b_train_grpo_zero.sbatch`)
+* **Smoke Test v15a (`72167`, LM-head GRPO-Zero without zero-init head, `lr=2.5e-6`, `grad_accum=8`):** Ran 12h cleanly (confirming zero bugs in KV-cache, doc-scaled energy, and unified `grpo_core`), but base `Qwen2.5-3B-Instruct`'s LM head exhibited a `~90%` zero-shot prior for `[6] DECOMPOSE_LLM` (`3,400 J`, `35` steps/hr, `KL=0.011` at step 414).
+* **Smoke Test v15b (Ported Zero-Init 9-Action Linear Head + Horizon-Feasibility Mask from `origin/feat/grpo-zero-hyperparams` commits `4313ddf`/`6d70eb5`):**
+  * Replaces base LM-head token logits with a **zero-initialized 9-action linear head** (`action_head.pt`, `weight=0`, `bias=0`, exact uniform `1/8` start, bypassing the 152k LM head inside `KVCachedRouterSession`!), trained with differential head LR (`lr=1.0e-5`, `head_lr_mult=5.0` → `5.0e-5`, `min_lr=1.0e-6`, `grad_accum=4`, `clip_eps=0.2`, `temp=1.0`, KL vs exact uniform over valid actions) and horizon-feasibility masking (`steps_remaining <= unanswered + 1` → `[0, 1]`, `steps_remaining <= 2` → mask `[6, 7]`).
 ```bash
-# GRPO-Zero Smoke Test (3,000 steps = Stage 1 + Stage 2 compute budget, 3B Director + KV-Cache)
+# GRPO-Zero Smoke Test v15b (Zero-Init 9-Action Head + KV-Cache + Doc-Scaled Energy)
 sbatch hpc/run_05b_train_grpo_zero.sbatch \
-  --run_name thrifty-rag-v15-grpo-zero-25e5 \
-  --output_dir models/thrifty-rag-v15-grpo-zero-25e5 \
+  --run_name thrifty-rag-v15-grpo-zero-head-25e5 \
+  --output_dir models/thrifty-rag-v15-grpo-zero-head-25e5 \
   --datasets hotpot,squad,nq \
   --joule_lambda 2.5e-4 \
-  --learning_rate 2.5e-6 \
-  --min_lr 5.0e-7 \
-  --warmup_updates 12 \
+  --learning_rate 1.0e-5 \
+  --head_lr_mult 5.0 \
+  --min_lr 1.0e-6 \
   --kl_coef 0.001 \
-  --gradient_accum 8 \
+  --clip_eps 0.2 \
+  --temperature 1.0 \
+  --gradient_accum 4 \
   --start_step 0 \
   --total_steps 3000 \
   --save_steps 500,1000,1500,2000,2500,3000 \

@@ -52,43 +52,46 @@ def get_action_name(action_id: int) -> str:
     return mapping.get(action_id, "UNKNOWN")
 
 
-def get_valid_action_mask(state: Dict[str, Any], device: Any):
+def get_valid_action_mask(
+    state: Dict[str, Any],
+    device: Any,
+    max_steps: int = 15,
+):
     """
-    Minimal 3-invariant structural execution grammar over the 8 active tools (0-7):
-      1. Plan completion: once all planned subqueries are ANSWERED, allow only
-         final synthesis [0, 1] (GEN_SLM / GEN_LLM).
-      2. No plan-overwrite: while subqueries exist (active plan), disallow [6, 7]
-         (DEC_LLM / DEC_RSN) to prevent overwriting state['subqueries'].
-      3. No deterministic no-ops: immediately after reasoning [4, 5], disallow [4, 5]
-         (workers decode greedily at T=0, so repeated reasoning with unchanged
-         context produces identical output).
+    Minimal horizon-feasibility + non-overwrite execution mask over the 8 active tools (0-7):
+      1. Reserved FAIL (8): always terminates in failure with no answer.
+      2. Horizon feasibility (guaranteed-timeout prevention):
+         - When `steps_remaining <= unanswered_subqueries + 1`, only [0, 1] (GEN_SLM / GEN_LLM)
+           can finish all remaining subqueries plus the main answer before `max_steps`.
+         - When `steps_remaining <= 2`, disallow [6, 7] (decomposing cannot finish in time).
+      3. Single decomposition plan: once `subqueries` exist, disallow [6, 7] so the policy
+         cannot overwrite `state['subqueries']` mid-plan.
 
-    Action 8 (FAIL) is reserved/masked under the active 8-action execution protocol.
-    Non-decomposed retrieval depth and SLM-vs-LLM selection are completely unconstrained.
+    Reasoning escalation (e.g., 4 -> 5, or post-subquery reasoning), retrieval depth,
+    and SLM-vs-LLM selection remain completely unconstrained.
     """
     import torch
-    from src.env.state import get_active_subquery
 
     mask = torch.zeros(9, dtype=torch.bool, device=device)
     history = state.get("history", [])
     subqueries = state.get("subqueries", [])
-    active_sq = get_active_subquery(state) if subqueries else None
 
-    # Invariant 1: All subqueries answered -> synthesize final answer
-    if len(subqueries) > 0 and active_sq is None:
+    steps_remaining = max(0, int(max_steps) - len(history))
+    unanswered_subqueries = sum(
+        1 for sq in subqueries if sq.get("status") != "ANSWERED"
+    )
+
+    # Rule 2a: Must spend remaining steps on GEN (0/1) to finish all subqueries + main answer
+    if steps_remaining <= unanswered_subqueries + 1:
         mask[[ACTION_GEN_SLM, ACTION_GEN_LLM]] = True
         return mask
 
     # Default: all 8 active actions valid (0-7); reserved FAIL (8) masked
     mask[[0, 1, 2, 3, 4, 5, 6, 7]] = True
 
-    # Invariant 2: Active decomposition plan -> prevent overwriting subqueries
-    if len(subqueries) > 0:
+    # Rule 2b & 3: Disallow decomposition if a plan already exists or <=2 steps remain
+    if len(subqueries) > 0 or steps_remaining <= 2:
         mask[[ACTION_DEC_LLM, ACTION_DEC_RSN]] = False
-
-    # Invariant 3: Prevent deterministic consecutive reasoning no-ops (4/5 -> 4/5)
-    if history and history[-1].get("action_id") in (ACTION_RSN_SLM, ACTION_RSN_LLM):
-        mask[[ACTION_RSN_SLM, ACTION_RSN_LLM]] = False
 
     return mask
 
@@ -97,13 +100,14 @@ def build_action_mask(
     state: Dict[str, Any],
     device: Any,
     use_action_mask: bool = False,
+    max_steps: int = 15,
 ):
     """
-    Returns either the 3-invariant structural execution mask (when `use_action_mask=True`)
+    Returns either the structural + horizon-feasibility mask (when `use_action_mask=True`)
     or an unmasked all-True boolean tensor over all 9 action slots.
     """
     import torch
 
     if use_action_mask:
-        return get_valid_action_mask(state, device)
+        return get_valid_action_mask(state, device, max_steps=max_steps)
     return torch.ones(9, dtype=torch.bool, device=device)

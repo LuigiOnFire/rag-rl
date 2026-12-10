@@ -43,7 +43,12 @@ from src.agent import actions
 from src.agent.actions import build_action_mask, get_valid_action_mask
 from src.agent.prompts import format_state_for_prompt
 from src.oracle.judge import SoftJudge
-from src.rl.grpo_core import KVCachedRouterSession, get_action_token_tensor
+from src.rl.grpo_core import (
+    ACTION_HEAD_FILENAME,
+    KVCachedRouterSession,
+    forward_action_logits,
+    get_action_token_tensor,
+)
 
 SFT_MODEL_PATH     = "models/green-rag-sft-v1"
 # Director backbone is explicitly decoupled from Ollama's SLM_MODEL worker env var.
@@ -146,15 +151,19 @@ def greedy_action(
     valid_mask: torch.Tensor,
     device: torch.device,
     kv_session: Optional[KVCachedRouterSession] = None,
+    action_head: Optional[torch.nn.Module] = None,
 ) -> int:
     with torch.no_grad():
         if kv_session is not None:
-            logits = kv_session.forward_last_logits(prompt)
+            action_logits = kv_session.forward_action_logits(prompt)
+        elif action_head is not None:
+            inputs = tokenizer(prompt, return_tensors="pt").to(device)
+            action_logits = forward_action_logits(model, action_head, inputs)[0]
         else:
             inputs = tokenizer(prompt, return_tensors="pt").to(device)
             logits = model(**inputs, logits_to_keep=1, use_cache=False).logits[0, -1, :]
-        action_tokens = get_action_token_tensor(tokenizer, logits.device)
-        action_logits = logits[action_tokens].float()
+            action_tokens = get_action_token_tensor(tokenizer, logits.device)
+            action_logits = logits[action_tokens].float()
         action_logits = action_logits.masked_fill(~valid_mask, -1e9)
         action_idx = torch.argmax(action_logits).item()
     return int(action_idx)
@@ -168,19 +177,26 @@ def rollout_greedy(
     device: torch.device,
     use_action_mask: bool = False,
     use_kv_cache: bool = True,
+    action_head: Optional[torch.nn.Module] = None,
 ) -> Tuple[List[int], GreenState, bool]:
     model.eval()
+    if action_head is not None:
+        action_head.eval()
     state = copy.deepcopy(initial_state)
     state["router_joules"] = 0.0
     action_ids = []
     format_valid = False
-    kv_session = KVCachedRouterSession(model, tokenizer, device, use_kv_cache=use_kv_cache)
+    kv_session = KVCachedRouterSession(
+        model, tokenizer, device, use_kv_cache=use_kv_cache, action_head=action_head
+    )
     prev_doc_count = len(state.get("documents", []))
 
     try:
         for step_i in range(MAX_STEPS_PER_TRAJ):
             prompt = format_state_for_prompt(state, max_steps=MAX_STEPS_PER_TRAJ) + " Action: "
-            valid_mask = build_action_mask(state, device, use_action_mask=use_action_mask)
+            valid_mask = build_action_mask(
+                state, device, use_action_mask=use_action_mask, max_steps=MAX_STEPS_PER_TRAJ
+            )
             cur_doc_count = len(state.get("documents", []))
             new_docs = max(0, cur_doc_count - prev_doc_count)
             prev_doc_count = cur_doc_count
@@ -189,7 +205,13 @@ def rollout_greedy(
                 torch.cuda.synchronize()
             with engine.track_energy("ROUTER_DECISION") as router_metrics:
                 action_id = greedy_action(
-                    model, tokenizer, prompt, valid_mask, device, kv_session=kv_session
+                    model,
+                    tokenizer,
+                    prompt,
+                    valid_mask,
+                    device,
+                    kv_session=kv_session,
+                    action_head=action_head,
                 )
                 if torch.cuda.is_available() and not engine.offline_energy:
                     torch.cuda.synchronize()
@@ -442,10 +464,13 @@ def evaluate_policy(
     ref_2_1_records: Optional[List[Dict[str, Any]]] = None,
     use_action_mask: bool = False,
     use_kv_cache: bool = True,
+    action_head: Optional[torch.nn.Module] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
         model.eval()
+    if action_head is not None:
+        action_head.eval()
 
     per_query_records: List[Dict[str, Any]] = []
     t0 = time.time()
@@ -474,6 +499,7 @@ def evaluate_policy(
                 device,
                 use_action_mask=use_action_mask,
                 use_kv_cache=use_kv_cache,
+                action_head=action_head,
             )
         q_latency = time.perf_counter() - t_q0
 
@@ -965,6 +991,23 @@ def main():
                     )
                 else:
                     model.load_adapter(load_path, adapter_name=adapter_name, is_trainable=False)
+
+                ckpt_action_head = None
+                for head_candidate in (
+                    os.path.join(ckpt_path, ACTION_HEAD_FILENAME),
+                    os.path.join(load_path, ACTION_HEAD_FILENAME),
+                ):
+                    if os.path.isfile(head_candidate):
+                        ckpt_action_head = torch.nn.Linear(
+                            base_model.config.hidden_size, 9, bias=True, device=device, dtype=torch.float32
+                        )
+                        ckpt_action_head.load_state_dict(
+                            torch.load(head_candidate, map_location=device, weights_only=True)
+                        )
+                        ckpt_action_head.eval()
+                        logger.info("Loaded 9-action linear head from %s", head_candidate)
+                        break
+
                 res, rec = evaluate_policy(
                     dataset=ds,
                     label=label,
@@ -977,6 +1020,7 @@ def main():
                     ref_2_1_records=ref_2_1_records,
                     use_action_mask=args.use_action_mask,
                     use_kv_cache=not args.no_kv_cache,
+                    action_head=ckpt_action_head,
                 )
                 all_summaries.append(res)
                 all_per_query[f"{ds}::{label}"] = rec

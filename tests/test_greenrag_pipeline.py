@@ -160,7 +160,12 @@ def _ensure_stub_modules():
                 self.optimizer = optimizer
                 self.lr_lambda = lr_lambda
 
-        torch_nn = _stub_module("torch.nn", {"Dropout": type("Dropout", (), {})})
+        torch_nn = _stub_module("torch.nn", {
+            "Dropout": type("Dropout", (), {}),
+            "Linear": type("Linear", (), {}),
+            "Module": type("Module", (), {}),
+            "init": types.SimpleNamespace(zeros_=lambda x: x),
+        })
         torch_nn_f = _stub_module("torch.nn.functional", {"log_softmax": _log_softmax, "softmax": _softmax})
         torch_optim = _stub_module("torch.optim", {"AdamW": object})
         torch_sched = _stub_module("torch.optim.lr_scheduler", {"LambdaLR": _DummyLambdaLR})
@@ -551,6 +556,7 @@ class TestPipelineScripts(unittest.TestCase):
             }
             with open(cal_path, "w", encoding="utf-8") as f:
                 json.dump(custom, f)
+            cost_table._CACHE["mtime"] = None
             cost_table.reload_cost_table(cal_path)
 
             self.assertAlmostEqual(
@@ -807,15 +813,14 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertTrue(m_ret[actions.ACTION_DEC_RSN])
         self.assertFalse(m_ret[actions.ACTION_FAIL])
 
-        # Invariant 3: After reasoning (4/5), consecutive reasoning (4/5) masked; retrieval (2/3) & decompose (6/7) valid
-        st_rsn = dict(st0, history=[{"action_id": actions.ACTION_RSN_LLM}])
+        # After reasoning (4/5), escalating or refining reasoning (e.g. 4 -> 5) remains allowed
+        st_rsn = dict(st0, history=[{"action_id": actions.ACTION_RSN_SLM}])
         m_rsn = _as_list(actions.get_valid_action_mask(st_rsn, "cpu"))
-        self.assertFalse(m_rsn[actions.ACTION_RSN_SLM])
-        self.assertFalse(m_rsn[actions.ACTION_RSN_LLM])
+        self.assertTrue(m_rsn[actions.ACTION_RSN_LLM])
         self.assertTrue(m_rsn[actions.ACTION_RET_VEC])
         self.assertTrue(m_rsn[actions.ACTION_DEC_LLM])
 
-        # Invariant 2: Active subquery plan masks plan-overwrite (6, 7) but still allows follow-up retrieval after reasoning
+        # Active decomposition plan masks plan-overwrite (6, 7) while allowing retrieval, reasoning, and generation
         st_sq = dict(
             st0,
             subqueries=[{"id": 0, "question": "What is A?", "status": "ACTIVE", "answer": None}],
@@ -824,18 +829,29 @@ class TestPipelineScripts(unittest.TestCase):
         m_sq = _as_list(actions.get_valid_action_mask(st_sq, "cpu"))
         self.assertFalse(m_sq[actions.ACTION_DEC_LLM])
         self.assertFalse(m_sq[actions.ACTION_DEC_RSN])
-        self.assertFalse(m_sq[actions.ACTION_RSN_SLM])
-        self.assertTrue(m_sq[actions.ACTION_RET_VEC])  # follow-up retrieval allowed!
+        self.assertTrue(m_sq[actions.ACTION_RSN_LLM])
+        self.assertTrue(m_sq[actions.ACTION_RET_VEC])
         self.assertTrue(m_sq[actions.ACTION_GEN_LLM])
 
-        # Invariant 1: All subqueries ANSWERED -> only [0, 1] synthesis valid
+        # Once all subqueries are ANSWERED, reasoning/retrieval remain allowed (only re-decompose 6/7 & FAIL 8 masked)
         st_done = dict(
             st0,
             subqueries=[{"id": 0, "question": "What is A?", "status": "ANSWERED", "answer": "Alpha"}],
             history=[{"action_id": actions.ACTION_GEN_LLM}],
         )
         m_done = _as_list(actions.get_valid_action_mask(st_done, "cpu"))
-        self.assertEqual(m_done, [True, True, False, False, False, False, False, False, False])
+        self.assertEqual(m_done, [True, True, True, True, True, True, False, False, False])
+
+        # Horizon feasibility: steps_remaining <= 2 disallows DEC (6, 7); steps_remaining <= unanswered + 1 forces [0, 1]
+        st_near_end = dict(st0, history=[{"action_id": actions.ACTION_RET_KEY}] * 13)  # 2 steps remaining
+        m_near_end = _as_list(actions.get_valid_action_mask(st_near_end, "cpu", max_steps=15))
+        self.assertFalse(m_near_end[actions.ACTION_DEC_LLM])
+        self.assertFalse(m_near_end[actions.ACTION_DEC_RSN])
+        self.assertTrue(m_near_end[actions.ACTION_GEN_LLM])
+
+        st_last = dict(st0, history=[{"action_id": actions.ACTION_RET_KEY}] * 14)  # 1 step remaining
+        m_last = _as_list(actions.get_valid_action_mask(st_last, "cpu", max_steps=15))
+        self.assertEqual(m_last, [True, True, False, False, False, False, False, False, False])
 
     def test_append_only_prompt_prefix_and_kv_cache_reuse(self):
         import torch
@@ -918,6 +934,7 @@ class TestPipelineScripts(unittest.TestCase):
             }
             with open(cal_path, "w", encoding="utf-8") as f:
                 json.dump(custom, f)
+            cost_table._CACHE["mtime"] = None
             cost_table.reload_cost_table(cal_path)
 
             # Worker scaling: flat at <=5 docs, scales upward above 5 docs

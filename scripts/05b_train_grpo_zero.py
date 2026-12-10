@@ -21,6 +21,7 @@ sys.path.append(os.getcwd())
 
 from src.agent.actions import build_action_mask, get_valid_action_mask
 from src.rl.grpo_core import (
+    ACTION_HEAD_FILENAME,
     BATCH_SIZE,
     CLIP_EPS,
     EVAL_EVERY,
@@ -41,8 +42,11 @@ from src.rl.grpo_core import (
     compute_causal_returns,
     compute_reward,
     compute_step_advantages,
+    create_zero_action_head,
+    forward_action_logits,
     get_action_token_tensor,
     grpo_loss,
+    load_action_head_if_present,
     parse_save_steps,
     rollout_batch_parallel,
     rollout_one_trajectory,
@@ -68,19 +72,22 @@ _ACTION_TOKEN_TENSOR = None
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Direct GRPO-Zero Training from Base Model (No SFT)")
-    parser.add_argument("--learning_rate", type=float, default=2.5e-6, help="Peak learning rate after warmup (default: 2.5e-6)")
+    parser = argparse.ArgumentParser(description="Direct GRPO-Zero Training from Base Model (No SFT, Zero-Init Action Head)")
+    parser.add_argument("--learning_rate", type=float, default=1.0e-5, help="Peak LoRA learning rate after warmup (default: 1.0e-5)")
+    parser.add_argument("--head_lr_mult", type=float, default=5.0, help="LR multiplier for zero-init 9-action linear head (default: 5.0)")
     parser.add_argument("--lr_schedule", choices=["cosine", "constant"], default="cosine", help="LR decay schedule after warmup (default: cosine)")
-    parser.add_argument("--warmup_updates", type=int, default=12, help="Linear warmup optimizer updates (default: 12)")
-    parser.add_argument("--min_lr", type=float, default=5.0e-7, help="Absolute cosine decay floor LR (overrides --min_lr_ratio when set; default: 5.0e-7)")
+    parser.add_argument("--warmup_updates", type=int, default=None, help="Linear warmup optimizer updates (default: 5%% of stage updates)")
+    parser.add_argument("--min_lr", type=float, default=1.0e-6, help="Absolute cosine decay floor LR (default: 1.0e-6)")
     parser.add_argument("--min_lr_ratio", type=float, default=0.1, help="Fallback cosine decay floor fraction of peak LR if --min_lr is None")
-    parser.add_argument("--kl_coef", type=float, default=0.001, help="KL coefficient against frozen base Instruct model (default: 0.001)")
-    parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="PPO clipping epsilon")
+    parser.add_argument("--kl_coef", type=float, default=0.001, help="KL coefficient against uniform initial prior (default: 0.001)")
+    parser.add_argument("--clip_eps", type=float, default=0.2, help="PPO clipping epsilon (default: 0.2 for GRPO-Zero)")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Rollout sampling temperature (default: 1.0 for on-policy GRPO-Zero)")
+    parser.add_argument("--num_generations", type=int, default=NUM_GENERATIONS, help="Number of rollouts G per prompt (default: 4)")
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
     parser.add_argument("--danger_pay_base", type=float, default=0.10, help="Deprecated (retained for CLI compatibility)")
     parser.add_argument("--run_name", type=str, default="thrifty-rag-grpo-zero")
     parser.add_argument("--output_dir", type=str, default="models/thrifty-rag-grpo-zero")
-    parser.add_argument("--gradient_accum", type=int, default=8)
+    parser.add_argument("--gradient_accum", type=int, default=4, help="Gradient accumulation steps (default: 4)")
     parser.add_argument("--joule_lambda", type=float, default=2.5e-4, help="SMDP energy discount coefficient (J^-1)")
     parser.add_argument("--seed", type=int, default=42, help="Global random seed for dataset order and sampling")
     parser.add_argument("--resume_from", type=str, default=None, help="Path to checkpoint directory to resume from")
@@ -184,6 +191,7 @@ def main():
     )
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+    action_head = create_zero_action_head(base_model.config.hidden_size, device)
     if args.resume_from:
         active_adapter_path = args.resume_from
         if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
@@ -192,8 +200,13 @@ def main():
         model = PeftModel.from_pretrained(
             base_model, active_adapter_path, adapter_name="active_rl", is_trainable=True
         )
+        if not load_action_head_if_present(action_head, args.resume_from, device):
+            logger.warning("No %s found in %s; keeping zero-initialized action head.", ACTION_HEAD_FILENAME, args.resume_from)
     else:
-        logger.info("Initializing fresh LoRA adapter (r=%d, alpha=%d) directly on base model...", args.lora_r, args.lora_alpha)
+        logger.info(
+            "Initializing fresh LoRA adapter (r=%d, alpha=%d) + zero-init 9-action linear head (exact uniform start)...",
+            args.lora_r, args.lora_alpha,
+        )
         lora_cfg = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -204,7 +217,9 @@ def main():
         )
         model = get_peft_model(base_model, lora_cfg, adapter_name="active_rl")
 
-    run_grpo_training_loop(model, tokenizer, args, device, reference_mode="disable_adapter")
+    run_grpo_training_loop(
+        model, tokenizer, args, device, reference_mode="disable_adapter", action_head=action_head
+    )
 
 
 if __name__ == "__main__":

@@ -32,18 +32,20 @@ export PYSERINI_CACHE="/scratch.hpc/$USER/.cache/pyserini"
 mkdir -p "$PYSERINI_CACHE"
 export APPTAINERENV_PYSERINI_CACHE="$PYSERINI_CACHE"
 
-# Default to 3,000-step mixed-dataset GRPO-Zero smoke test (compute-matched to 2-stage SFT+GRPO)
+# Default to 3,000-step mixed-dataset GRPO-Zero smoke test (zero-init 9-action head + KV-cache)
 if [ $# -eq 0 ]; then
     set -- \
-        --run_name thrifty-rag-v15-grpo-zero-25e5 \
-        --output_dir models/thrifty-rag-v15-grpo-zero-25e5 \
+        --run_name thrifty-rag-v15-grpo-zero-head-25e5 \
+        --output_dir models/thrifty-rag-v15-grpo-zero-head-25e5 \
         --datasets hotpot,squad,nq \
         --joule_lambda 2.5e-4 \
-        --learning_rate 2.5e-6 \
-        --min_lr 5.0e-7 \
-        --warmup_updates 12 \
+        --learning_rate 1.0e-5 \
+        --head_lr_mult 5.0 \
+        --min_lr 1.0e-6 \
         --kl_coef 0.001 \
-        --gradient_accum 8 \
+        --clip_eps 0.2 \
+        --temperature 1.0 \
+        --gradient_accum 4 \
         --start_step 0 \
         --total_steps 3000 \
         --save_steps 500,1000,1500,2000,2500,3000 \
