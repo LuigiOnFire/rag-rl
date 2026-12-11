@@ -1058,6 +1058,76 @@ class TestPipelineScripts(unittest.TestCase):
             workers.llm_worker = orig_llm
             workers.slm_worker = orig_slm
 
+    def test_dapo_clip_higher_entropy_bonus_and_kl_free_ref_skip(self):
+        import torch
+        from src.rl import grpo_core
+
+        # Skip cleanly if running under lightweight torch stub without autograd
+        if not hasattr(torch, "tensor") or not hasattr(torch.tensor([1.0]), "backward"):
+            return
+
+        class _FakeTok:
+            def __call__(self, prompt, return_tensors="pt"):
+                return {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+
+            def encode(self, s, add_special_tokens=False):
+                return [int(s)] if s.isdigit() else [0]
+
+        adapters_used = []
+        param_logits = torch.zeros(9, dtype=torch.float32, requires_grad=True)
+
+        class _DummyLM:
+            def set_adapter(self, name):
+                adapters_used.append(name)
+
+            def train(self):
+                pass
+
+            def eval(self):
+                pass
+
+            def __call__(self, **kwargs):
+                return types.SimpleNamespace(logits=param_logits.view(1, 1, 9))
+
+        valid_mask = torch.tensor([True, True, True, True, True, True, True, True, False], dtype=torch.bool)
+        trajs = [
+            [{"step_i": 0, "action_id": 2, "prompt": "p", "old_logprob": torch.tensor(-2.4), "valid_mask": valid_mask, "step_joules": 50.0}],
+            [{"step_i": 0, "action_id": 0, "prompt": "p", "old_logprob": torch.tensor(-2.0), "valid_mask": valid_mask, "step_joules": 50.0}],
+        ]
+        rewards = [0.95, -0.10]
+        correct_flags = [True, False]
+
+        # 1. KL-free (kl_coef=0.0) MUST skip reference adapter forward pass and compute finite entropy
+        orig_cache = grpo_core._ACTION_TOKEN_TENSOR
+        grpo_core._ACTION_TOKEN_TENSOR = None
+        try:
+            metrics_out = {}
+            loss_no_ent, kl_zero, had_bwd = grpo_core.grpo_loss(
+                _DummyLM(), _FakeTok(), trajs, rewards, correct_flags,
+                joule_lambda=1e-4, device=torch.device("cpu"),
+                kl_coef=0.0, clip_eps=0.2, clip_eps_high=0.28, ent_coef=0.0,
+                no_force_trajectory=True, reference_mode="adapter",
+                metrics_out=metrics_out,
+            )
+            self.assertTrue(had_bwd)
+            self.assertEqual(kl_zero, 0.0)
+            self.assertNotIn("reference", adapters_used)
+            self.assertGreater(metrics_out["entropy"], 1.9)  # uniform over 8 actions -> ln(8) ≈ 2.079
+
+            # 2. Positive ent_coef must reduce total loss (since loss adds -ent_coef * entropy)
+            param_logits.grad = None
+            metrics_ent = {}
+            loss_with_ent, _, _ = grpo_core.grpo_loss(
+                _DummyLM(), _FakeTok(), trajs, rewards, correct_flags,
+                joule_lambda=1e-4, device=torch.device("cpu"),
+                kl_coef=0.0, clip_eps=0.2, clip_eps_high=0.28, ent_coef=0.05,
+                no_force_trajectory=True, reference_mode="adapter",
+                metrics_out=metrics_ent,
+            )
+            self.assertLess(loss_with_ent, loss_no_ent)
+        finally:
+            grpo_core._ACTION_TOKEN_TENSOR = orig_cache
+
 
 if __name__ == "__main__":
     unittest.main()

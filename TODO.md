@@ -14,12 +14,12 @@ C) Post-Eval (`71324`) Refactoring & Publication Polish
    - Lossless append-only prompt format with token-verified `KVCachedRouterSession` reuse (`past_key_values`), calibrated offline per-doc prefill scaling from `71324`, and unified `src/rl/grpo_core.py` powering both `05_train_grpo.py` and `05b_train_grpo_zero.py`.
 3) [IN PROGRESS] 3,000-step zero-init-head GRPO-Zero smoke test (`72252`, `hpc/run_05b_train_grpo_zero.sbatch`, `λ = 2.5e-4`), then re-run `03_train_sft` on the append-only prompt format before launching matched GRPO-SFT vs. GRPO-Zero sweeps.
 
-D) Maybe
-1) Lightweight GRPO exploration upgrades (only if `72252` shows premature entropy/path collapse by step 300–500):
-   - Shift compute from batch to group (`BATCH_SIZE = 1, G = 8` instead of `BATCH_SIZE = 2, G = 4`) for 2x counterfactual paths per query at identical rollout compute.
-   - Add DAPO "Clip-Higher" asymmetric PPO clipping (`clip_eps_low = 0.2`, `clip_eps_high = 0.28`) so rare exploratory actions can gain probability faster on surprise wins.
-   - Add a tiny always-on entropy floor (`ent_coef ≈ 0.003–0.005`, or avoid decoupling uniform-prior KL on GRPO-Zero all-pass groups) so minority tools (`[0]`, `[4]`, `[5]`, `[6]`) don't get permanently pruned.
-   - Avoid intrinsic curiosity / RND (rewards `[3 -> 3 -> 3]` doc-spam), ε-greedy noise, and critic-based UCB/ensembles.
-2) KL-free GRPO cleanup (Dr. GRPO / DAPO formulation):
-   - Set `kl_coef = 0.0` across both GRPO-Zero (`05b`) and GRPO-SFT (`05`), replacing KL + conditional all-pass KL decoupling with PPO clipping (`clip_eps`) + an explicit tiny entropy bonus (`ent_coef ≈ 0.001–0.003`).
-   - Short-circuit the reference-model forward pass in `src/rl/grpo_core.py` when `kl_coef == 0.0` (~30–40% faster backward updates for GRPO-SFT).
+D) Maybe (NOW IMPLEMENTED FOR GRPO-ZERO SALVAGE)
+1) [DONE] Lightweight GRPO exploration upgrades (`src/rl/grpo_core.py`, `scripts/05b_train_grpo_zero.py`, `hpc/run_05b_train_grpo_zero.sbatch`):
+   - Shift compute from batch to group (`--batch_size 1 --num_generations 8 --gradient_accum 8` = 64 rollouts / 8 prompts per update) for 2x counterfactual paths per query at identical rollout compute per step, plus lowered `--head_lr_mult 2.0` to prevent premature head-bias lock-in.
+   - Added DAPO "Clip-Higher" asymmetric PPO clipping (`--clip_eps 0.2 --clip_eps_high 0.28`) so rare exploratory actions can gain probability faster on surprise wins.
+   - Added always-on Shannon entropy floor (`--ent_coef 0.005`) over valid actions so minority tools (`[0]`, `[4]`, `[5]`, `[6]`) don't get permanently pruned (logged as `train/entropy`).
+   - Avoided intrinsic curiosity / RND, ε-greedy noise, and critic-based UCB/ensembles.
+2) [DONE] KL-free GRPO cleanup (Dr. GRPO / DAPO formulation):
+   - Set `--kl_coef 0.0` default on GRPO-Zero (`05b`), supported `--kl_coef 0.0` + `--ent_coef` + `--sft_model_path` on GRPO-SFT (`05`).
+   - Short-circuited the reference-model forward pass in `src/rl/grpo_core.py` when `effective_kl_coef <= 0.0` (~30–40% faster backward updates for KL-free GRPO-SFT).

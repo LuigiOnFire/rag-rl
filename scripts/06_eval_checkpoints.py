@@ -287,10 +287,10 @@ def rollout_fixed_policy(
             if not history:
                 aid = actions.ACTION_DEC_LLM
             elif active_sq is not None:
+                # Validated by 72359/72452 (C0_base_vec): [6 -> 3 -> 1 -> ...] matches [6 -> 3 -> 5 -> 1 -> ...]
+                # accuracy while cutting energy 2.5x (~1,325 J vs ~3,363 J) by dropping redundant RSN_LLM.
                 if last_act in (6, 7, 0, 1):
                     aid = actions.ACTION_RET_VEC
-                elif last_act in (2, 3):
-                    aid = actions.ACTION_RSN_LLM
                 else:
                     aid = actions.ACTION_GEN_LLM
             else:

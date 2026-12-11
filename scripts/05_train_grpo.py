@@ -72,8 +72,13 @@ def main():
     parser.add_argument("--warmup_updates", type=int, default=12, help="Linear warmup optimizer updates (default: 12)")
     parser.add_argument("--min_lr", type=float, default=5.0e-7, help="Absolute cosine decay floor LR (overrides --min_lr_ratio when set; default: 5.0e-7)")
     parser.add_argument("--min_lr_ratio", type=float, default=0.1, help="Fallback cosine decay floor fraction of peak LR if --min_lr is None")
-    parser.add_argument("--kl_coef", type=float, default=0.0015)
-    parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="PPO clipping epsilon")
+    parser.add_argument("--kl_coef", type=float, default=0.0015, help="KL divergence penalty beta (set 0.0 to skip reference forward pass)")
+    parser.add_argument("--ent_coef", type=float, default=0.0, help="Optional always-on Shannon entropy bonus over valid actions (default: 0.0)")
+    parser.add_argument("--clip_eps", type=float, default=CLIP_EPS, help="Lower PPO clipping epsilon")
+    parser.add_argument("--clip_eps_high", type=float, default=None, help="Optional upper DAPO Clip-Higher epsilon (defaults to --clip_eps)")
+    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE, help="Questions per rollout step (default: 2)")
+    parser.add_argument("--num_generations", type=int, default=NUM_GENERATIONS, help="Number of rollouts G per prompt (default: 4)")
+    parser.add_argument("--sft_model_path", type=str, default=SFT_MODEL_PATH, help="Path to post-SFT LoRA adapter for reference/init")
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
     parser.add_argument("--danger_pay_base", type=float, default=0.10, help="Deprecated (retained for CLI compatibility)")
     parser.add_argument("--run_name", type=str, default="thrifty-rag-grpo-baseline")
@@ -167,7 +172,8 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    tokenizer = AutoTokenizer.from_pretrained(SFT_MODEL_PATH)
+    sft_path = args.sft_model_path
+    tokenizer = AutoTokenizer.from_pretrained(sft_path)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
@@ -180,11 +186,11 @@ def main():
     )
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    logger.info("Setting up LoRA reference and active adapters from SFT: %s...", SFT_MODEL_PATH)
+    logger.info("Setting up LoRA reference and active adapters from SFT: %s...", sft_path)
     model = PeftModel.from_pretrained(
-        base_model, SFT_MODEL_PATH, adapter_name="reference", is_trainable=False
+        base_model, sft_path, adapter_name="reference", is_trainable=False
     )
-    active_adapter_path = args.resume_from if args.resume_from else SFT_MODEL_PATH
+    active_adapter_path = args.resume_from if args.resume_from else sft_path
     if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):
         active_adapter_path = os.path.join(active_adapter_path, "active_rl")
 
