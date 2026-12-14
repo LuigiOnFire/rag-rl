@@ -1128,6 +1128,63 @@ class TestPipelineScripts(unittest.TestCase):
         finally:
             grpo_core._ACTION_TOKEN_TENSOR = orig_cache
 
+    def test_per_backbone_cost_table_and_router_only_calibration(self):
+        from src.env import cost_table
+        from src.oracle.calibrator import EnergyCalibrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = os.path.join(tmp, "cost_base.json")
+            out_path = os.path.join(tmp, "cost_0.5b.json")
+            base_payload = {
+                "datasets": {"hotpot": {"0": 48.0, "1": 152.0, "2": 47.0}},
+                "default": {"0": 60.0, "1": 190.0, "2": 49.0},
+                "router_decision": 16.0,
+                "telemetry": {"hotpot": {"0": {"mean_joules": 48.0}}, "router_decision": {"mean_joules": 16.0}},
+            }
+            with open(base_path, "w", encoding="utf-8") as f:
+                json.dump(base_payload, f)
+
+            # Verify --router-only copies worker costs and updates router_decision & director_model
+            cal = EnergyCalibrator(
+                output_path=out_path,
+                use_ephemeral=True,
+                director_model="Qwen/Qwen2.5-0.5B-Instruct",
+                router_only=True,
+                base_cost_table=base_path,
+            )
+
+            class _NoOpTracker:
+                def stop(self):
+                    return 0.0
+
+            with mock.patch.object(cal, "_start_tracker", return_value=_NoOpTracker()):
+                payload = cal.run()
+
+            self.assertEqual(payload["datasets"]["hotpot"]["1"], 152.0)
+            self.assertEqual(payload["metadata"]["director_model"], "Qwen/Qwen2.5-0.5B-Instruct")
+            self.assertTrue(os.path.isfile(out_path))
+
+            # Verify COST_TABLE_PATH env override switches active cost table dynamically
+            payload["router_decision"] = 3.5
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+            orig_env = os.environ.get("COST_TABLE_PATH")
+            try:
+                os.environ["COST_TABLE_PATH"] = out_path
+                cost_table._CACHE["mtime"] = None
+                self.assertAlmostEqual(cost_table.get_router_decision_joules(step_i=0), 3.5)
+            finally:
+                if orig_env is None:
+                    os.environ.pop("COST_TABLE_PATH", None)
+                else:
+                    os.environ["COST_TABLE_PATH"] = orig_env
+                cost_table._CACHE["mtime"] = None
+
+        # Verify new CLI flags parse cleanly in 05_train_grpo.py and 06_eval_checkpoints.py
+        for script_rel in ("scripts/01c_calibrate.py", "scripts/05_train_grpo.py", "scripts/06_eval_checkpoints.py"):
+            ast.parse((REPO_ROOT / script_rel).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

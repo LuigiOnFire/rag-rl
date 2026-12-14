@@ -7,7 +7,13 @@ from src.agent import actions
 
 logger = logging.getLogger(__name__)
 
-COST_TABLE_PATH = "data/meta/cost_table.json"
+COST_TABLE_PATH = os.getenv("COST_TABLE_PATH", "data/meta/cost_table.json")
+
+
+def resolve_cost_table_path(cost_table_path: Optional[str] = None) -> str:
+    if cost_table_path:
+        return cost_table_path
+    return os.getenv("COST_TABLE_PATH", COST_TABLE_PATH)
 
 # Legacy mean per-action energy (Joules) from Table III (Qwen2.5-3B/32B + CPU IndexFlatIP).
 # Used ONLY as a fallback when data/meta/cost_table.json has not been calibrated yet.
@@ -239,7 +245,7 @@ _CONTEXT_SLM_ACTIONS = {
 
 
 def get_router_decision_joules(
-    cost_table_path: str = COST_TABLE_PATH,
+    cost_table_path: Optional[str] = None,
     new_docs: int = 0,
     total_docs: int = 0,
     step_i: int = 0,
@@ -253,7 +259,7 @@ def get_router_decision_joules(
         small attention overhead over total cached docs.
       - Uncached (`kv_cached=False`): full re-prefill scaling with `total_docs`.
     """
-    reload_cost_table(cost_table_path)
+    reload_cost_table(resolve_cost_table_path(cost_table_path))
     val = _CACHE.get("router_decision")
     base_j = float(val) if val is not None else DEFAULT_ROUTER_DECISION_JOULES
     if base_j <= 0.0:
@@ -279,11 +285,11 @@ def get_router_decision_joules(
 def get_offline_step_joules(
     dataset: str,
     action_id: int,
-    cost_table_path: str = COST_TABLE_PATH,
+    cost_table_path: Optional[str] = None,
     num_docs: int = 0,
 ) -> float:
     ds_key = normalize_dataset_key(dataset)
-    cal_datasets, cal_default = reload_cost_table(cost_table_path)
+    cal_datasets, cal_default = reload_cost_table(resolve_cost_table_path(cost_table_path))
 
     if ds_key in cal_datasets and action_id in cal_datasets[ds_key]:
         base_j = float(cal_datasets[ds_key][action_id])

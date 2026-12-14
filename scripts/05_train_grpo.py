@@ -3,6 +3,7 @@
 """
 
 import argparse
+import json
 import logging
 import os
 import random
@@ -16,6 +17,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 sys.path.append(os.getcwd())
 
 from src.agent.actions import build_action_mask, get_valid_action_mask
+from src.env import cost_table as cost_table_mod
 from src.rl.grpo_core import (
     BATCH_SIZE,
     CLIP_EPS,
@@ -79,6 +81,8 @@ def main():
     parser.add_argument("--batch_size", type=int, default=BATCH_SIZE, help="Questions per rollout step (default: 2)")
     parser.add_argument("--num_generations", type=int, default=NUM_GENERATIONS, help="Number of rollouts G per prompt (default: 4)")
     parser.add_argument("--sft_model_path", type=str, default=SFT_MODEL_PATH, help="Path to post-SFT LoRA adapter for reference/init")
+    parser.add_argument("--base_model", type=str, default=None, help="Optional HF Director backbone ID (auto-detected from SFT adapter_config.json if omitted)")
+    parser.add_argument("--cost_table_path", type=str, default=None, help="Optional path to calibrated cost_table JSON (e.g., per-backbone router calibration)")
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="AdamW beta1 momentum parameter")
     parser.add_argument("--danger_pay_base", type=float, default=0.10, help="Deprecated (retained for CLI compatibility)")
     parser.add_argument("--run_name", type=str, default="thrifty-rag-grpo-baseline")
@@ -172,15 +176,32 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    if args.cost_table_path:
+        os.environ["COST_TABLE_PATH"] = args.cost_table_path
+        cost_table_mod.COST_TABLE_PATH = args.cost_table_path
+        cost_table_mod.reload_cost_table(args.cost_table_path)
+        logger.info("Using custom calibrated cost table: %s", args.cost_table_path)
+
     sft_path = args.sft_model_path
+    base_model_id = args.base_model
+    if not base_model_id:
+        adapter_cfg_path = os.path.join(sft_path, "adapter_config.json")
+        if os.path.isfile(adapter_cfg_path):
+            try:
+                with open(adapter_cfg_path, "r", encoding="utf-8") as f:
+                    base_model_id = json.load(f).get("base_model_name_or_path")
+            except Exception as exc:
+                logger.warning("Could not read base_model_name_or_path from %s: %s", adapter_cfg_path, exc)
+    base_model_id = base_model_id or BASE_MODEL_ID
+
     tokenizer = AutoTokenizer.from_pretrained(sft_path)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
-    logger.info("Loading Base Model in native BF16: %s...", BASE_MODEL_ID)
+    logger.info("Loading Base Model in native BF16: %s...", base_model_id)
     base_model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL_ID,
+        base_model_id,
         torch_dtype=torch.bfloat16,
         device_map="auto",
     )

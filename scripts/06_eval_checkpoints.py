@@ -770,7 +770,27 @@ def main():
         action="store_true",
         help="Disable prefix KV-cache reuse during greedy router rollouts",
     )
+    parser.add_argument(
+        "--base-model",
+        "--base_model",
+        dest="base_model",
+        type=str,
+        default=None,
+        help="Optional override for initial Director base model ID (auto-detected per checkpoint from adapter_config.json)",
+    )
     args = parser.parse_args()
+
+    def _detect_checkpoint_base_model(path: str, fallback: str) -> str:
+        cfg_path = os.path.join(path, "adapter_config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    bm = json.load(f).get("base_model_name_or_path")
+                if bm:
+                    return str(bm)
+            except Exception as exc:
+                logger.warning("Could not read base_model_name_or_path from %s: %s", cfg_path, exc)
+        return fallback
 
     target_datasets = args.datasets if args.datasets else [args.dataset]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -781,25 +801,40 @@ def main():
     tokenizer = None
     base_model = None
     model = None
+    current_base_model_id: Optional[str] = None
 
-    if need_router_model:
-        tokenizer_source = SFT_MODEL_PATH if (has_sft and not args.skip_sft) else BASE_MODEL_ID
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
+    def _ensure_base_model(target_base_id: str, tokenizer_hint: Optional[str] = None) -> None:
+        nonlocal tokenizer, base_model, model, current_base_model_id
+        if current_base_model_id == target_base_id and base_model is not None:
+            return
+        if model is not None:
+            del model
+            model = None
+        if base_model is not None:
+            del base_model
+            base_model = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        tok_src = tokenizer_hint if (tokenizer_hint and os.path.isdir(tokenizer_hint)) else target_base_id
+        tokenizer = AutoTokenizer.from_pretrained(tok_src)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-
-        logger.info("Loading Director Base Model in BF16: %s...", BASE_MODEL_ID)
+        logger.info("Loading Director Base Model in BF16: %s...", target_base_id)
         base_model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL_ID,
+            target_base_id,
             torch_dtype=torch.bfloat16,
             device_map="auto",
         )
+        current_base_model_id = target_base_id
 
-        if has_sft and not args.skip_sft:
-            model = PeftModel.from_pretrained(
-                base_model, SFT_MODEL_PATH, adapter_name="sft_base", is_trainable=False
-            )
-    else:
+    if need_router_model and (not args.skip_sft and has_sft):
+        init_base_id = args.base_model or _detect_checkpoint_base_model(SFT_MODEL_PATH, BASE_MODEL_ID)
+        _ensure_base_model(init_base_id, tokenizer_hint=SFT_MODEL_PATH)
+        model = PeftModel.from_pretrained(
+            base_model, SFT_MODEL_PATH, adapter_name="sft_base", is_trainable=False
+        )
+    elif not need_router_model:
         logger.info("Baseline-only evaluation mode: skipping Director GPU model load.")
 
     all_summaries: List[Dict[str, Any]] = []
@@ -984,6 +1019,9 @@ def main():
                 adapter_name = f"ckpt_{ds}_{i}"
                 label = "/".join(ckpt_path.strip("/").split("/")[-2:])
                 logger.info("=== [%s] Evaluating Checkpoint: %s ===", ds, label)
+
+                ckpt_base_id = args.base_model or _detect_checkpoint_base_model(load_path, BASE_MODEL_ID)
+                _ensure_base_model(ckpt_base_id, tokenizer_hint=ckpt_path if os.path.isfile(os.path.join(ckpt_path, "tokenizer_config.json")) else None)
 
                 if model is None:
                     model = PeftModel.from_pretrained(

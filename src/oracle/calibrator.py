@@ -44,6 +44,10 @@ class EnergyCalibrator:
         output_path: str = "data/meta/cost_table.json",
         use_ephemeral: bool = False,
         seed: int = 42,
+        director_model: Optional[str] = None,
+        sft_adapter: Optional[str] = None,
+        router_only: bool = False,
+        base_cost_table: Optional[str] = None,
     ):
         self.datasets = [normalize_dataset_key(ds) for ds in datasets]
         self.iterations = max(1, int(iterations))
@@ -52,6 +56,10 @@ class EnergyCalibrator:
         self.output_path = output_path
         self.use_ephemeral = use_ephemeral
         self.seed = seed
+        self.director_model = director_model or os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct")
+        self.sft_adapter = sft_adapter
+        self.router_only = router_only
+        self.base_cost_table = base_cost_table or "data/meta/cost_table.json"
 
         self.dataset_costs: Dict[str, Dict[str, float]] = {}
         self.default_costs: Dict[str, float] = {}
@@ -124,7 +132,7 @@ class EnergyCalibrator:
         logits_to_keep=1) over realistic Step-0 and post-retrieval Step-1 prompts.
         Skipped in --ephemeral smoke-test mode to avoid downloading HF weights.
         """
-        director_model_id = os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct")
+        director_model_id = self.director_model
         if self.use_ephemeral:
             self.router_decision_joules = 0.0
             self.router_telemetry = {
@@ -151,8 +159,8 @@ class EnergyCalibrator:
             torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
             device_map="auto" if torch.cuda.is_available() else None,
         )
-        sft_adapter = "models/green-rag-sft-v1"
-        if os.path.isdir(sft_adapter):
+        sft_adapter = self.sft_adapter if self.sft_adapter is not None else "models/green-rag-sft-v1"
+        if sft_adapter and os.path.isdir(sft_adapter):
             try:
                 from peft import PeftModel
                 model = PeftModel.from_pretrained(model, sft_adapter)
@@ -301,93 +309,106 @@ class EnergyCalibrator:
             # 0. Calibrate Director/Orchestrator decision forward pass before loading large indices/Ollama models
             self._calibrate_router_decision(tracker)
 
-            for ds in self.datasets:
-                corpus_type = "ephemeral" if self.use_ephemeral else corpus_type_for_dataset(ds)
-                if not self.use_ephemeral and current_corpus is not None and corpus_type != current_corpus:
-                    # Free previous FAISS index + corpus pickle before loading the next corpus
-                    GlobalRetriever._instances.clear()
-                current_corpus = corpus_type
+            if self.router_only:
+                if not os.path.isfile(self.base_cost_table):
+                    raise FileNotFoundError(
+                        f"--router-only requires an existing base cost table at {self.base_cost_table}"
+                    )
+                with open(self.base_cost_table, "r", encoding="utf-8") as f:
+                    base_payload = json.load(f)
+                self.dataset_costs = base_payload.get("datasets", {})
+                self.default_costs = base_payload.get("default", {})
+                base_telem = base_payload.get("telemetry", {})
+                self.telemetry = {k: v for k, v in base_telem.items() if k != "router_decision"}
+                print(f"Reused worker action costs from {self.base_cost_table} (--router-only).")
+            else:
+                for ds in self.datasets:
+                    corpus_type = "ephemeral" if self.use_ephemeral else corpus_type_for_dataset(ds)
+                    if not self.use_ephemeral and current_corpus is not None and corpus_type != current_corpus:
+                        # Free previous FAISS index + corpus pickle before loading the next corpus
+                        GlobalRetriever._instances.clear()
+                    current_corpus = corpus_type
 
-                print(f"\n=== Calibrating dataset: {ds} (corpus={corpus_type}, index={self.index_type}) ===")
-                retriever = self._build_retriever(ds)
-                engine = GreenEngine(retriever=retriever, offline_energy=True)
+                    print(f"\n=== Calibrating dataset: {ds} (corpus={corpus_type}, index={self.index_type}) ===")
+                    retriever = self._build_retriever(ds)
+                    engine = GreenEngine(retriever=retriever, offline_energy=True)
 
-                total_needed = max(self.warmup, self.iterations)
-                queries = self._load_queries(ds, total_needed)
-                self._warmup_stack(engine, ds, queries)
+                    total_needed = max(self.warmup, self.iterations)
+                    queries = self._load_queries(ds, total_needed)
+                    self._warmup_stack(engine, ds, queries)
 
-                ds_costs: Dict[str, float] = {}
-                ds_telemetry: Dict[str, Dict[str, object]] = {}
+                    ds_costs: Dict[str, float] = {}
+                    ds_telemetry: Dict[str, Dict[str, object]] = {}
 
-                for action_id in actions.ALL_ACTION_IDS:
-                    name = actions.get_action_name(action_id)
-                    if action_id == actions.ACTION_FAIL:
-                        ds_costs[str(action_id)] = 0.0
+                    for action_id in actions.ALL_ACTION_IDS:
+                        name = actions.get_action_name(action_id)
+                        if action_id == actions.ACTION_FAIL:
+                            ds_costs[str(action_id)] = 0.0
+                            ds_telemetry[str(action_id)] = {
+                                "action_name": name,
+                                "mean_joules": 0.0,
+                                "median_joules": 0.0,
+                                "mean_latency_sec": 0.0,
+                                "effective_power_watts": 0.0,
+                                "samples": 0,
+                            }
+                            continue
+
+                        print(f"  Calibrating [{action_id}] {name}...")
+                        energies: List[float] = []
+                        gpu_energies: List[float] = []
+                        latencies: List[float] = []
+
+                        for i in range(self.iterations):
+                            query = queries[i % len(queries)]
+                            # Prepare realistic context BEFORE starting CodeCarbon task capture
+                            state = self._prepare_state_for_action(engine, ds, query, action_id)
+
+                            task_name = f"cal_{ds}_{action_id}_{i}"
+                            t0 = time.perf_counter()
+                            tracker.start_task(task_name)
+                            try:
+                                engine.step(state, action_id, argument=None)
+                            except Exception as exc:
+                                print(f"    Error running {name} (iter {i}): {exc}")
+                            finally:
+                                task = tracker.stop_task(task_name)
+                                elapsed = time.perf_counter() - t0
+                                parts = self._extract_energy(task)
+                                energies.append(parts["total_joules"])
+                                gpu_energies.append(parts["gpu_joules"])
+                                latencies.append(elapsed)
+
+                        mean_j = statistics.mean(energies) if energies else 0.0
+                        med_j = statistics.median(energies) if energies else 0.0
+                        mean_gpu_j = statistics.mean(gpu_energies) if gpu_energies else 0.0
+                        mean_lat = statistics.mean(latencies) if latencies else 0.0
+                        eff_w = mean_j / max(mean_lat, 1e-6)
+
+                        print(
+                            f"    -> mean={mean_j:.2f} J (GPU={mean_gpu_j:.2f} J) | median={med_j:.2f} J | "
+                            f"latency={mean_lat:.2f} s | power={eff_w:.1f} W"
+                        )
+                        ds_costs[str(action_id)] = round(mean_j, 4)
                         ds_telemetry[str(action_id)] = {
                             "action_name": name,
-                            "mean_joules": 0.0,
-                            "median_joules": 0.0,
-                            "mean_latency_sec": 0.0,
-                            "effective_power_watts": 0.0,
-                            "samples": 0,
+                            "mean_joules": round(mean_j, 4),
+                            "median_joules": round(med_j, 4),
+                            "mean_gpu_joules": round(mean_gpu_j, 4),
+                            "mean_latency_sec": round(mean_lat, 4),
+                            "effective_power_watts": round(eff_w, 2),
+                            "samples": len(energies),
                         }
-                        continue
 
-                    print(f"  Calibrating [{action_id}] {name}...")
-                    energies: List[float] = []
-                    gpu_energies: List[float] = []
-                    latencies: List[float] = []
+                    self.dataset_costs[ds] = ds_costs
+                    self.telemetry[ds] = ds_telemetry
 
-                    for i in range(self.iterations):
-                        query = queries[i % len(queries)]
-                        # Prepare realistic context BEFORE starting CodeCarbon task capture
-                        state = self._prepare_state_for_action(engine, ds, query, action_id)
-
-                        task_name = f"cal_{ds}_{action_id}_{i}"
-                        t0 = time.perf_counter()
-                        tracker.start_task(task_name)
-                        try:
-                            engine.step(state, action_id, argument=None)
-                        except Exception as exc:
-                            print(f"    Error running {name} (iter {i}): {exc}")
-                        finally:
-                            task = tracker.stop_task(task_name)
-                            elapsed = time.perf_counter() - t0
-                            parts = self._extract_energy(task)
-                            energies.append(parts["total_joules"])
-                            gpu_energies.append(parts["gpu_joules"])
-                            latencies.append(elapsed)
-
-                    mean_j = statistics.mean(energies) if energies else 0.0
-                    med_j = statistics.median(energies) if energies else 0.0
-                    mean_gpu_j = statistics.mean(gpu_energies) if gpu_energies else 0.0
-                    mean_lat = statistics.mean(latencies) if latencies else 0.0
-                    eff_w = mean_j / max(mean_lat, 1e-6)
-
-                    print(
-                        f"    -> mean={mean_j:.2f} J (GPU={mean_gpu_j:.2f} J) | median={med_j:.2f} J | "
-                        f"latency={mean_lat:.2f} s | power={eff_w:.1f} W"
-                    )
-                    ds_costs[str(action_id)] = round(mean_j, 4)
-                    ds_telemetry[str(action_id)] = {
-                        "action_name": name,
-                        "mean_joules": round(mean_j, 4),
-                        "median_joules": round(med_j, 4),
-                        "mean_gpu_joules": round(mean_gpu_j, 4),
-                        "mean_latency_sec": round(mean_lat, 4),
-                        "effective_power_watts": round(eff_w, 2),
-                        "samples": len(energies),
-                    }
-
-                self.dataset_costs[ds] = ds_costs
-                self.telemetry[ds] = ds_telemetry
-
-            # Compute cross-dataset default averages
-            self.default_costs = {}
-            for action_id in actions.ALL_ACTION_IDS:
-                key = str(action_id)
-                vals = [tbl[key] for tbl in self.dataset_costs.values() if key in tbl]
-                self.default_costs[key] = round(statistics.mean(vals), 4) if vals else 0.0
+                # Compute cross-dataset default averages
+                self.default_costs = {}
+                for action_id in actions.ALL_ACTION_IDS:
+                    key = str(action_id)
+                    vals = [tbl[key] for tbl in self.dataset_costs.values() if key in tbl]
+                    self.default_costs[key] = round(statistics.mean(vals), 4) if vals else 0.0
         finally:
             tracker.stop()
             if self.dataset_costs:
@@ -431,7 +452,7 @@ class EnergyCalibrator:
             },
             "metadata": {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "director_model": os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-3B-Instruct"),
+                "director_model": self.director_model,
                 "slm_model": workers.SLM_NAME,
                 "llm_model": workers.LLM_NAME,
                 "index_type": "ephemeral" if self.use_ephemeral else self.index_type,

@@ -823,4 +823,49 @@ sbatch hpc/run_05b_train_grpo_zero.sbatch \
 ```
 *(Note: Once `72252` passes the step 300–500 green light, launch the remaining GRPO-Zero $\lambda_J$ points in parallel and run `hpc/run_03_train_sft.sbatch --latest-run-only` (~30 min on existing `02_generate` trajectories) to produce an append-only SFT adapter for the matched GRPO-SFT ablation.)*
 
+---
+
+### Phase 15c / 15d Completed Sweep & Live Single-GPU Pareto Evaluation (Commits `78f9d02`, `f45aaf8` | Jobs `72359`–`72828`)
+
+#### Supporting Runs & Ablations
+* **`72377` (`01c_calibrate`, `00:16:22`, COMPLETED `0:0`):** Refreshed `data/meta/cost_table.json` under Tier-1 Decomposition (`GEN_SLM` `48–79 J`, `GEN_LLM` `152–212 J`, `RET_KEY` `47–50 J`, `RET_VEC` `141–174 J`, `RSN_SLM` `88–94 J`, `RSN_LLM` `999–1,256 J`, `DEC_LLM` `341–433 J`, `DEC_RSN` `1,160–1,273 J`).
+* **`72360` (`03_train_sft`, `00:16:34`, COMPLETED `0:0`):** Trained append-only KV-cache SFT warm-start (`88.0%` token acc) → `models/thrifty-rag-sft-v15`.
+* **`72359` & `72452` (Decomposition Pilot & Prompt Ablations, `N=30` / `N=45`):** Validated lean `[6 -> 3 -> 1 ...]` (dropping redundant per-subquery `[5] RSN_LLM`) as the strongest decomposition baseline (`5.1×` cheaper than v14's `6,817 J`); updated `rollout_fixed_policy("fixed_decompose")` in `scripts/06_eval_checkpoints.py` (commit `f45aaf8`).
+* **Vanilla GRPO-Zero (`72378`–`72381`, commit `78f9d02`):**
+  * `72379` (`2.5e-4`, `09:20:00`) collapsed to `100% [2 -> 1]`; `72380` (`1.0e-3`, `06:10:00`) and `72381` (`4.0e-3`, `04:14:00`) collapsed to `100% [2 -> 0]`; `72378` (`8.0e-5`, cancelled @ step `908`) fell into 14-step `[2]` retrieval spam.
+* **DAPO GRPO-Zero Salvage (`72522`–`72523`, commit `f45aaf8` — `B=1, G=8, accum=8, head_lr_mult=2.0, kl_coef=0.0, ent_coef=0.005, clip_eps=0.2, clip_eps_high=0.28`):**
+  * `72523` (`2.5e-4`, `30:07:12`, COMPLETED `0:0`): Cured entropy collapse (`61%` active groups, `Ent=0.57`) and recovered adaptive routing, but never learned `[4] RSN_SLM` and looped on `17.7%` of eval queries (`5.80` avg steps). `72522` (`1.0e-4`) cancelled @ step `1,463` (`14.45`-step retrieval loops).
+* **v15c GRPO-SFT Main Sweep (`72524`–`72527`, commit `f45aaf8`, from `models/thrifty-rag-sft-v15`, Dr. GRPO `lr=1.5e-6`, `kl_coef=0.0015`, `clip_eps=0.1`, `accum=8`, `3,000` steps):**
+  * `72527` (`3.0e-3`, `07:16:00`), `72526` (`6.0e-4`, `13:18:00`), `72524` (`2.5e-4`, `16:49:00`), `72525` (`1.0e-4`, `25:17:10`) — **all 4 COMPLETED `0:0`** with `0.0%` eval timeouts.
+
+#### Completed `72828` (`06_eval_v15c_pareto`, `06:55:32`, COMPLETED `0:0`) Live Single-GPU CodeCarbon Summary (`N = 600 = 200 × 3`, `seed = 42`)
+Output: `results/eval_thrifty_rag_v15c_pareto.json` | Publication Figures: `results/advisor_plots/01_pareto_macro_v15c.png`–`05_ablation_sft_vs_zero_dapo_v15c.png`.
+
+| Policy (Strictly Final `step_3000` Checkpoints) | Macro Acc | EM | F1 | Total J | Router J (% tot) | Worker J | Avg Steps | MH% | Hotpot | SQuAD | NQ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Direct SLM `[0]` | 8.83% | 8.50% | 10.97% | 35.7 J | 0.0 J (0%) | 35.7 J | 1.00 | 0.0% | 13.0% | 3.5% | 10.0% |
+| Direct LLM `[1]` | 18.50% | 17.83% | 23.50% | 91.4 J | 0.0 J (0%) | 91.4 J | 1.00 | 0.0% | 26.5% | 10.0% | 19.0% |
+| Fixed `[2 -> 0]` (Key→SLM) | 21.67% | 19.50% | 26.84% | 104.2 J | 0.0 J (0%) | 104.2 J | 2.00 | 0.0% | 27.0% | 22.0% | 16.0% |
+| Fixed `[2 -> 1]` (Key→LLM) | 35.67% | 32.67% | 42.40% | 279.6 J | 0.0 J (0%) | 279.6 J | 2.00 | 0.0% | 48.0% | 32.0% | 27.0% |
+| Fixed `[3 -> 1]` (Vec→LLM) | 36.00% | 33.50% | 42.75% | 392.3 J | 0.0 J (0%) | 392.3 J | 2.00 | 0.0% | 44.0% | 28.0% | 36.0% |
+| Iterative Multi-Hop (`Fixed IRCoT`) | 41.17% | 37.33% | 48.63% | 654.6 J | 0.0 J (0%) | 654.6 J | 4.00 | 100.0% | 51.5% | 32.5% | 39.5% |
+| Lean `Fixed Decompose` `[6->3->1...]` | 36.67% | 33.33% | 44.00% | 1,493.8 J | 0.0 J (0%) | 1,493.8 J | 5.80 | 100.0% | 45.5% | 23.0% | 41.5% |
+| **Offline Optimal (Waterfall Oracle)** | **57.50%** | **52.67%** | **57.81%** | **169.3 J** | 0.0 J (0%) | 169.3 J | 1.57 | 6.8% | 66.0% | 48.0% | 58.5% |
+| SFT Warm-Start (`thrifty-rag-sft-v15`) | 21.67% | 19.50% | 26.84% | 144.3 J | 44.2 J (31%) | 100.1 J | 2.00 | 0.0% | 27.0% | 22.0% | 16.0% |
+| **v15c GRPO-SFT `λ=3.0e-3` (`step_3000`)** | **36.00%** | 33.00% | 42.92% | **304.2 J** | 50.7 J (17%) | 253.5 J | 2.00 | 0.0% | 48.0% | 32.0% | 28.0% |
+| **v15c GRPO-SFT `λ=6.0e-4` (`step_3000`)** | **39.50%** | 35.67% | 47.30% | **584.0 J** | 80.2 J (14%) | 503.8 J | 3.20 | 61.2% | 48.0% | **34.0%** | 36.5% |
+| **v15c GRPO-SFT `λ=2.5e-4` (`step_3000`)** | **41.17%** | 37.33% | 48.70% | **764.2 J** | 98.3 J (13%) | 666.0 J | 4.08 | 100.0% | **51.5%** | 32.5% | 39.5% |
+| **v15c GRPO-SFT `λ=1.0e-4` (`step_3000`)** | **42.67%** | **39.00%** | **49.72%** | **1,224.7 J** | 148.3 J (12%) | 1,076.4 J | 6.53 | 100.0% | 50.5% | **34.5%** | **43.0%** |
+| Vanilla GRPO-Zero `λ=4.0e-3` (`step_3000`) | 21.50% | 19.33% | 26.78% | 145.4 J | 46.2 J (32%) | 99.3 J | 2.00 | 0.0% | 27.0% | 22.0% | 15.5% |
+| Vanilla GRPO-Zero `λ=2.5e-4` (`step_3000`) | 36.17% | 33.00% | 43.11% | 295.6 J | 46.9 J (16%) | 248.7 J | 2.00 | 0.0% | 49.0% | 32.0% | 27.5% |
+| **DAPO GRPO-Zero `λ=2.5e-4` (`step_3000`)** | **40.67%** | 37.67% | 48.36% | **753.9 J** | 132.1 J (18%) | 621.8 J | 5.80 | 59.2% | 48.0% | **38.0%** | 36.0% |
+
+#### Key Scientific Findings (`72828`)
+1. **Prefix KV-Cache Slashed Live Router Energy `3.1×–4.5×`:** Compared to Phase 14 (`71324`), multi-hop router overhead fell from `439.8 J → 98.3 J` (`-77.6%`, `4.5×` cut) at 4-step multi-hop and `461.3 J → 148.3 J` (`-67.9%`, `3.1×` cut) at 6.5-step multi-hop — closing v14's `317 J → 1,726 J` dead zone cleanly.
+2. **Tier-1 Decomposition + Lean `[6->3->1...]` Cut `Fixed Decompose` Energy `4.56×` & Boosted Accuracy:** `34.50% @ 6,817 J` (v14) → `36.67% @ 1,494 J` (v15c, NQ `41.5%`). Still, on full `N=600`, `Fixed Decompose` trails `Fixed IRCoT` (`41.17% @ 655 J`) on HotpotQA and SQuAD-Open, explaining why RL policies rationally favor iterative `[2->4->3->...]` reasoning over unconditional splitting.
+3. **Strictly Monotonic, Zero-Timeout Final-Checkpoint Frontier:** All 4 final `step_3000` GRPO-SFT checkpoints (`304 J → 584 J → 764 J → 1,225 J`; `36.0% → 39.5% → 41.2% → 42.7%`) outperform mid-training `best` checkpoints (`25e5/best`: `41.0% @ 872 J`, `1e4/best`: `41.7% @ 968 J`). `λ=1.0e-4` achieves the highest accuracy of any non-oracle policy (`42.67%`, NQ `43.0%`), wins expected SMDP reward outright at low $\lambda_J$ (`0.344` vs IRCoT `0.340` at $\lambda=5\text{e-5}$), and strictly Pareto-dominates `Fixed Decompose` on every dataset (`+6.0 pp` Acc, `-18%` total energy). `λ=6.0e-4` achieves genuine per-query adaptive gating (`39.50% @ 584 J`, `-11%` cheaper than IRCoT, `40.0%` SQuAD / `39.5%` NQ accuracy on early-stopped `[2->1]` queries).
+4. **3-Way RL Ablation at Matched $\lambda_J=2.5\text{e-4}$:** Vanilla GRPO-Zero collapses to `[2->1]` (`36.17%`, `0%` MH). Steelmanned DAPO GRPO-Zero rescues adaptive routing (`40.67% @ 754 J`, standout `38.0%` on SQuAD with `84.9%` escalation precision), proving RL from scratch can learn query-conditional gating—but without SFT priors it fails to discover `[4] RSN_SLM` bridge reasoning (`-3.5 pp` Hotpot, `-3.5 pp` NQ), loops on `17.7%` of queries (`5.80` steps, `132 J` router), and costs `1.8×` more GPU-hours (`30.1h` vs `16.8h`).
+5. **Remaining Bottleneck (3B Router Tax):** Even with KV-cache, the `3B` Director costs `51–148 J/query`, which explains why static `0 J`-router baselines narrowly edge `GRPO-SFT` in live total `E[R]` at $\lambda=2.5\text{e-4}$ (`0.291` vs `0.281`) and $\lambda=6.0\text{e-4}$ (`0.237` vs `0.218`) despite `GRPO-SFT` being strictly competitive on worker-only energy (`504 J` vs `655 J` for `6e-4`). Distilling the router to a `0.5B–1.5B` backbone is the highest-leverage next step.
+
+
 
