@@ -867,5 +867,42 @@ Output: `results/eval_thrifty_rag_v15c_pareto.json` | Publication Figures: `resu
 4. **3-Way RL Ablation at Matched $\lambda_J=2.5\text{e-4}$:** Vanilla GRPO-Zero collapses to `[2->1]` (`36.17%`, `0%` MH). Steelmanned DAPO GRPO-Zero rescues adaptive routing (`40.67% @ 754 J`, standout `38.0%` on SQuAD with `84.9%` escalation precision), proving RL from scratch can learn query-conditional gating—but without SFT priors it fails to discover `[4] RSN_SLM` bridge reasoning (`-3.5 pp` Hotpot, `-3.5 pp` NQ), loops on `17.7%` of queries (`5.80` steps, `132 J` router), and costs `1.8×` more GPU-hours (`30.1h` vs `16.8h`).
 5. **Remaining Bottleneck (3B Router Tax):** Even with KV-cache, the `3B` Director costs `51–148 J/query`, which explains why static `0 J`-router baselines narrowly edge `GRPO-SFT` in live total `E[R]` at $\lambda=2.5\text{e-4}$ (`0.291` vs `0.281`) and $\lambda=6.0\text{e-4}$ (`0.237` vs `0.218`) despite `GRPO-SFT` being strictly competitive on worker-only energy (`504 J` vs `655 J` for `6e-4`). Distilling the router to a `0.5B–1.5B` backbone is the highest-leverage next step.
 
+---
+
+## Phase 16 (v16): Multi-Backbone Director Scaling (`0.5B` vs `1.5B` vs `3B`) & DAPO + SFT (`2×2` RL Ablation) (Commit `356ded8` | Jobs `72962`–`72969`)
+
+### Architecture & Infrastructure Changes (`356ded8`)
+* **Dynamic Per-Backbone Cost Tables (`src/env/cost_table.py`, `scripts/05_train_grpo.py`):** Resolved `COST_TABLE_PATH` dynamically (`--cost_table_path`) so `0.5B`, `1.5B`, and `3B` runs train in parallel against their own calibrated router costs without file collisions.
+* **Fast Router-Only Calibration (`src/oracle/calibrator.py`, `scripts/01c_calibrate.py`):** Added `--router-only`, `--director-model`, `--sft-adapter`, and `--base-cost-table` to reuse calibrated worker costs from `data/meta/cost_table.json` and profile only the new Director forward pass (~1–4 min per backbone).
+* **Automatic Multi-Backbone Loading (`scripts/05_train_grpo.py`, `scripts/06_eval_checkpoints.py`):** Auto-detects `base_model_name_or_path` from `<ckpt>/adapter_config.json` and swaps Director backbones/tokenizers cleanly inside a single evaluation job (`25/25` unit tests passing).
+
+### Prep Runs & Calibrated Director Scaling (`72963`, `72964`, `72966`, `72967`)
+* **`72963` (`03_train_sft` `1.5B`, `00:12:07`, COMPLETED `0:0`):** Trained append-only SFT on `Qwen/Qwen2.5-1.5B-Instruct` (`~87%` token acc) → `models/thrifty-rag-sft-v15-1.5b`.
+* **`72964` (`01c_calibrate --router-only` `1.5B`, `00:04:25`, COMPLETED `0:0`):** `router_decision = 8.24 J` (`35.1 ms`, `234.5 W`, **`1.86×` cheaper** than `3B`'s `15.30 J`) → `data/meta/cost_table_1.5b.json`.
+* **`72966` (`03_train_sft` `0.5B`, `00:05:07`, COMPLETED `0:0`):** Trained append-only SFT on `Qwen/Qwen2.5-0.5B-Instruct` → `models/thrifty-rag-sft-v15-0.5b`.
+* **`72967` (`01c_calibrate --router-only` `0.5B`, `00:00:45`, COMPLETED `0:0`):** `router_decision = 5.86 J` (`39.9 ms`, `146.9 W`, **`2.61×` cheaper** than `3B`) → `data/meta/cost_table_0.5b.json`.
+
+### Matched `λ = 2.5e-4` DAPO + SFT Scaling Runs & Live `N = 600` Evaluation (`72962`, `72965`, `72968`, `72969`)
+All 3 backbones trained with identical DAPO-style hyperparameters: `--joule_lambda 2.5e-4`, `--batch_size 1 --num_generations 8 --gradient_accum 8`, `--clip_eps 0.2 --clip_eps_high 0.28`, `--ent_coef 0.003`, `--kl_coef 0.0005`, `--learning_rate 1.5e-6 --min_lr 5.0e-7`, `3,000` steps, `--no-force-trajectory --use-action-mask --seed 42`.
+* **`72962` (`3B`, `18:27:59`), `72965` (`1.5B`, `12:48:20`), `72968` (`0.5B`, `07:21:09`):** All COMPLETED `0:0`.
+* **`72969` (`06_eval_v16_scaling`, `03:11:03`, COMPLETED `0:0`):** Output `results/eval_thrifty_rag_v16_dapo_sft_scaling.json` (identical `N=600 = 200 × 3`, `seed=42`, `0.0%` timeouts across all policies).
+
+| Policy (`step_3000` Final, matched `λ=2.5e-4`) | Macro Acc | EM | F1 | Total J | Router J | Worker J | Steps | MH% | HP / SQ / NQ | **`E[R(2.5e-4)]`** | Train Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Fixed `[2 -> 1]` (`0 J` rtr, ref `72828`) | 35.67% | 32.67% | 42.40% | 279.6 J | 0.0 J | 279.6 J | 2.00 | 0.0% | 48.0 / 32.0 / 27.0 | `0.2683` | — |
+| Fixed IRCoT (`0 J` rtr, ref `72828`) | 41.17% | 37.33% | 48.63% | 654.6 J | 0.0 J | 654.6 J | 4.00 | 100.0% | 51.5 / 32.5 / 39.5 | `0.2907` | — |
+| SFT `1.5B` (`thrifty-rag-sft-v15-1.5b`) | 22.83% | 20.83% | 27.93% | 154.5 J | 34.7 J | 119.8 J | 1.91 | 0.0% | 30.0 / 22.5 / 16.0 | `0.1425` | 0.2h |
+| SFT `0.5B` (`thrifty-rag-sft-v15-0.5b`) | 25.00% | 22.67% | 30.83% | 179.0 J | 32.6 J | 146.4 J | 2.00 | 0.0% | 30.0 / 27.5 / 17.5 | `0.1641` | 0.1h |
+| v15c Dr. GRPO-SFT `3B` (`72524`) | 41.17% | 37.33% | 48.70% | 764.2 J | 98.3 J | 666.0 J | 4.08 | 100.0% | **51.5** / 32.5 / 39.5 | `0.2812` | 16.8h |
+| **v16 DAPO-SFT `0.5B` (`72968`)** | 35.83% | 32.67% | 42.93% | **277.5 J** | **30.7 J** | 246.7 J | 2.00 | 0.2% | 49.0 / 31.5 / 27.0 | `0.2702` | **7.4h** |
+| **v16 DAPO-SFT `1.5B` (`72965`) ★** | **40.33%** | **37.00%** | **47.49%** | **539.4 J** | **54.3 J** | **485.0 J** | **3.16** | **57.8%** | **50.5 / 32.0 / 38.5** | **`0.2928` (BEST)** | **12.8h** |
+| **v16 DAPO-SFT `3B` (`72962`)** | **41.67%** | **37.50%** | **48.64%** | 814.3 J | 96.3 J | 718.0 J | 4.45 | 100.0% | 50.0 / **34.0** / **41.0** | `0.2816` | 18.5h |
+
+#### Key Scientific Findings (`72969`)
+1. **First Learned Policy to Strictly Beat ALL Static Baselines on Live Total `E[R]` at Mid-$\lambda$:** `v16 DAPO-SFT 1.5B` achieves **`E[R(2.5e-4)] = 0.2928`** > `Fixed IRCoT` (`0.2907`) > `3B DAPO-SFT` (`0.2816`) > `3B Dr. GRPO-SFT` (`0.2812`) > `Fixed [2->1]` (`0.2683`), cutting total live energy **`-17.6%` vs `Fixed IRCoT`** (`539.4 J` vs `654.6 J`, `-27.2%` on HotpotQA) even after paying `54.3 J` of live router overhead, and strictly Pareto-dominating `v15c 3B 6e-4` (`39.50% @ 584.0 J`).
+2. **Genuine 4-Tool Query- & Dataset-Conditional Routing (`1.5B`):** Learned `[1]`, `[2->1]`, `[3->1]`, and `[2->4->3->1]` with `+9.3 pp` to `+19.5 pp` early-exit accuracy (`57.3%` Hotpot, `51.5%` SQuAD, `38.7%` NQ on single-hop exits), autonomously discovered dataset-specific dense retrieval `[3->1]` (`15.5%` NQ vs `8.5%` SQuAD vs `0.5%` Hotpot, matching where `[3->1]` beats `[2->1]` by `+9 pp`), and stayed completely loop-free (`3.16` steps, `0.0%` timeouts).
+3. **Inverted-U Director Scaling Law (`0.5B` < `3B` < `1.5B` in `E[R]`):** `0.5B` is under-capacity and collapses to `[2->1]` (`0.2%` MH); `3B` gets highest raw accuracy (`41.67%`, `+0.50 pp` over `v15c 3B` and `Fixed IRCoT`) but loses adaptivity (`100%` MH) and pays `96.3 J` router tax; **`1.5B`** hits the Pareto-optimal sweet spot (`54.3 J` router, `57.8%` adaptive MH, `12.8h` training).
+
+
 
 

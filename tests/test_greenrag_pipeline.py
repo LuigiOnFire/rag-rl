@@ -1185,6 +1185,99 @@ class TestPipelineScripts(unittest.TestCase):
         for script_rel in ("scripts/01c_calibrate.py", "scripts/05_train_grpo.py", "scripts/06_eval_checkpoints.py"):
             ast.parse((REPO_ROOT / script_rel).read_text(encoding="utf-8"))
 
+    def test_ucb_tool_signature_and_smdp_pbrs_intrinsic_rewards(self):
+        import math
+        from src.rl import grpo_core
+
+        # 1. Deduplicated tool signature collapses retrieval spam and caps long loops
+        spam_traj = [{"action_id": 2}] * 10 + [{"action_id": 1}]
+        clean_traj = [{"action_id": 2}, {"action_id": 1}]
+        self.assertEqual(grpo_core.canonical_tool_signature(spam_traj), (2, 1))
+        self.assertEqual(
+            grpo_core.canonical_tool_signature(spam_traj),
+            grpo_core.canonical_tool_signature(clean_traj),
+        )
+        long_osc = [{"action_id": 2}] + [{"action_id": 4}, {"action_id": 3}] * 7
+        self.assertEqual(len(grpo_core.canonical_tool_signature(long_osc)), 6)
+
+        # 2. ToolSignatureUCB boosts rare tools, zeroes timeouts, and anneals to 0
+        ucb = grpo_core.ToolSignatureUCB(window=64)
+        t_common = [{"action_id": 2}, {"action_id": 1}]
+        t_rare = [{"action_id": 2}, {"action_id": 6}, {"action_id": 3}, {"action_id": 1}]
+        t_to = [{"action_id": 2}, {"action_id": 3}]
+        b0 = ucb.score_and_record_group(
+            [t_common, t_common, t_rare, t_to],
+            rewards=[-0.10, -0.10, -0.10, -0.25],
+            correct_flags=[False, False, False, False],
+            step=0,
+            ucb_coef=0.04,
+            anneal_steps=1500,
+        )
+        self.assertGreater(b0[2], b0[0])  # rare (2,6,3,1) > repeated (2,1)
+        self.assertEqual(b0[3], 0.0)      # timeout gets 0 novelty bonus
+        b_done = ucb.score_and_record_group(
+            [t_rare], rewards=[-0.10], correct_flags=[False],
+            step=1500, ucb_coef=0.04, anneal_steps=1500,
+        )
+        self.assertEqual(b_done, [0.0])
+
+        # 3. Evidence potential matches whole-word normalized GT and skips yes/no
+        st_hit = {"documents": [{"title": "France", "content": "The capital of France is Paris."}]}
+        st_no_false = {"documents": [{"title": "Bio", "content": "He is known for cinema."}]}
+        self.assertEqual(grpo_core.compute_evidence_potential(st_hit, ["Paris", "Paris, France"]), 1.0)
+        self.assertEqual(grpo_core.compute_evidence_potential(st_no_false, "no"), 0.0)
+        self.assertEqual(grpo_core.compute_evidence_potential(st_no_false, "known"), 1.0)
+        self.assertEqual(grpo_core.compute_evidence_potential(st_no_false, "know"), 0.0)
+
+        # 4. SMDP PBRS preserves parametric [0] > [2->1] energy order when both succeed
+        lam = 2.5e-4
+        r_direct = grpo_core.compute_causal_returns(
+            [{"step_joules": 40.0, "evidence_phi": 0.0}],
+            root_reward=math.exp(-lam * 40.0), is_correct=True, joule_lambda=lam,
+            pbrs_coef=0.08, final_evidence_phi=0.0,
+        )
+        r_ret = grpo_core.compute_causal_returns(
+            [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 1.0}],
+            root_reward=math.exp(-lam * 250.0), is_correct=True, joule_lambda=lam,
+            pbrs_coef=0.08, final_evidence_phi=1.0,
+        )
+        self.assertGreater(r_direct[0], r_ret[0])
+
+        # 5. PBRS rewards uncovering evidence on a missed extraction and penalizes post-evidence bloat
+        r_fail_found = grpo_core.compute_causal_returns(
+            [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 1.0}],
+            root_reward=-0.10, is_correct=False, joule_lambda=lam,
+            pbrs_coef=0.08, final_evidence_phi=1.0,
+        )
+        r_fail_miss = grpo_core.compute_causal_returns(
+            [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 0.0}],
+            root_reward=-0.10, is_correct=False, joule_lambda=lam,
+            pbrs_coef=0.08, final_evidence_phi=0.0,
+        )
+        self.assertGreater(r_fail_found[0], r_fail_miss[0])  # Step 0 gets +beta*exp(-lam*J) for finding doc
+        self.assertLess(r_fail_found[1], -0.10)              # Once doc already in context (phi=1), extra spend < 0
+
+        # 6. All-failed group with a timeout: zero-intrinsic fail never gets positive adv from timeout peer,
+        #    while genuine PBRS discovery gets bounded positive advantage
+        trajs_af = [
+            [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 1.0}],  # found doc
+            [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 0.0}],  # plain fail
+            [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 0.0}],  # timeout
+        ]
+        advs, all_ok = grpo_core.compute_step_advantages(
+            trajectories=trajs_af,
+            rewards=[-0.10, -0.10, -0.25],
+            correct_flags=[False, False, False],
+            joule_lambda=lam,
+            no_force_trajectory=True,
+            pbrs_coef=0.08,
+            final_evidence_phis=[1.0, 0.0, 0.0],
+        )
+        self.assertFalse(all_ok)
+        self.assertGreater(advs[0][0], 0.0)   # evidence discovery rewarded
+        self.assertLessEqual(advs[1][0], 0.0) # plain fail does NOT profit from sibling timeout
+        self.assertLess(advs[2][0], 0.0)      # timeout strictly penalized
+
 
 if __name__ == "__main__":
     unittest.main()

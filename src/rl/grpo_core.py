@@ -6,11 +6,13 @@ GRPO-Zero (`scripts/05b_train_grpo_zero.py`) as well as KV-cached greedy rollout
 in `scripts/06_eval_checkpoints.py`, ensuring apples-to-apples ablation parity.
 """
 
+import collections
 import copy
 import json
 import logging
 import math
 import os
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -282,28 +284,167 @@ def compute_reward(
     return -0.10, False
 
 
+_NON_EVIDENCE_ANSWERS = {"", "yes", "no", "true", "false", "unknown", "none", "null"}
+
+
+def canonical_tool_signature(traj: List[Dict[str, Any]], max_len: int = 6) -> Tuple[int, ...]:
+    """
+    Deduplicated canonical action-path signature for count-based UCB exploration.
+    Collapses consecutive duplicate action IDs (e.g., [2, 2, 2, 1] -> (2, 1)) and caps
+    length at `max_len` so retrieval spam or long oscillating loops cannot farm novelty.
+    """
+    sig: List[int] = []
+    for step in traj:
+        aid = int(step["action_id"])
+        if not sig or sig[-1] != aid:
+            sig.append(aid)
+            if len(sig) >= max_len:
+                break
+    return tuple(sig)
+
+
+class ToolSignatureUCB:
+    """Sliding-window count-based UCB novelty tracker over deduplicated tool signatures."""
+
+    def __init__(self, window: int = 256):
+        self.window = max(1, int(window))
+        self._history: collections.deque = collections.deque()
+        self._counts: collections.Counter = collections.Counter()
+
+    @staticmethod
+    def effective_coef(step: int, ucb_coef: float, anneal_steps: int) -> float:
+        base = float(ucb_coef)
+        if base <= 0.0:
+            return 0.0
+        if anneal_steps <= 0:
+            return base
+        frac = max(0.0, 1.0 - float(step) / float(anneal_steps))
+        return base * frac
+
+    def score_and_record_group(
+        self,
+        trajectories: List[List[Dict[str, Any]]],
+        rewards: List[float],
+        correct_flags: List[bool],
+        step: int,
+        ucb_coef: float,
+        anneal_steps: int,
+    ) -> List[float]:
+        beta_t = self.effective_coef(step, ucb_coef, anneal_steps)
+        sigs = [canonical_tool_signature(t) for t in trajectories]
+        if beta_t <= 0.0:
+            return [0.0] * len(trajectories)
+
+        group_counts = collections.Counter(sigs)
+        bonuses: List[float] = []
+        for sig, raw_r, is_corr in zip(sigs, rewards, correct_flags):
+            is_timeout = (not is_corr) and (raw_r <= -0.20)
+            if is_timeout or not sig:
+                bonuses.append(0.0)
+            else:
+                count = self._counts[sig] + max(0, group_counts[sig] - 1)
+                bonuses.append(beta_t / math.sqrt(float(count) + 1.0))
+
+        for sig in sigs:
+            if not sig:
+                continue
+            self._history.append(sig)
+            self._counts[sig] += 1
+            while len(self._history) > self.window:
+                old = self._history.popleft()
+                self._counts[old] -= 1
+                if self._counts[old] <= 0:
+                    del self._counts[old]
+
+        return bonuses
+
+
+def _normalize_evidence_text(text: str) -> str:
+    s = str(text or "").lower()
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\b(a|an|the)\b", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def compute_evidence_potential(state: Optional[GreenState], ground_truth: Any) -> float:
+    """
+    Training-only state potential Phi(s) in {0.0, 1.0} for Ng et al. (1999) PBRS:
+    returns 1.0 if any normalized ground-truth answer appears as a whole-word match
+    in the retrieved documents of `state`, else 0.0.
+    """
+    if not state or ground_truth is None:
+        return 0.0
+    docs = state.get("documents") or []
+    if not docs:
+        return 0.0
+
+    gt_list = ground_truth if isinstance(ground_truth, (list, tuple, set)) else [ground_truth]
+    norm_gts = []
+    for gt in gt_list:
+        ng = _normalize_evidence_text(str(gt))
+        if ng and ng not in _NON_EVIDENCE_ANSWERS:
+            norm_gts.append(ng)
+    if not norm_gts:
+        return 0.0
+
+    doc_chunks = []
+    for d in docs:
+        if isinstance(d, dict):
+            doc_chunks.append(f"{d.get('title', '')} {d.get('content', '')}")
+        else:
+            doc_chunks.append(str(d))
+    norm_corpus = f" {_normalize_evidence_text(' '.join(doc_chunks))} "
+    for ng in norm_gts:
+        if f" {ng} " in norm_corpus:
+            return 1.0
+    return 0.0
+
+
 def compute_causal_returns(
     traj: List[Dict[str, Any]],
     root_reward: float,
     is_correct: bool,
     joule_lambda: float,
+    ucb_bonus: float = 0.0,
+    pbrs_coef: float = 0.0,
+    final_evidence_phi: float = 0.0,
 ) -> List[float]:
     """
-    Computes Energy-Discounted SMDP Bellman causal return-to-go G_{i,t} for each step t.
-    For solved trajectories, G_{i,t} = exp(-joule_lambda * sum_{k=t}^{T-1} J_{i,k}),
-    stripping out sunk energy J_{<t} while preserving strict positivity (0, 1] and monotonicity.
+    Computes Energy-Discounted SMDP Bellman causal return-to-go G_{i,t} for each step t:
+      - Extrinsic: exp(-joule_lambda * sum_{k=t}^{T-1} J_{i,k}) for solved trajectories,
+        flat `root_reward` (-0.10 fail / -0.25 timeout) for failed trajectories.
+      - Optional intrinsic (non-timeout trajectories only):
+          + ucb_bonus  (annealed deduplicated tool-signature count UCB)
+          + pbrs_coef * (exp(-joule_lambda * J_{t:T-1}) * Phi_eff(s_final) - Phi(s_t))
+        where Phi_eff(s_final) = 1.0 if is_correct else final_evidence_phi so exact
+        energy ordering among solved trajectories (including parametric [0]/[1]) is preserved.
     """
     n_steps = len(traj)
     if n_steps == 0:
         return []
-    if not is_correct:
-        return [root_reward] * n_steps
 
-    returns = [0.0] * n_steps
+    is_timeout = (not is_correct) and (root_reward <= -0.20)
+    rem_discounts = [1.0] * n_steps
     remaining_joules = 0.0
     for t in range(n_steps - 1, -1, -1):
         remaining_joules += max(0.0, float(traj[t].get("step_joules", 0.0)))
-        returns[t] = math.exp(-joule_lambda * remaining_joules)
+        rem_discounts[t] = math.exp(-joule_lambda * remaining_joules)
+
+    if is_correct:
+        returns = list(rem_discounts)
+    else:
+        returns = [root_reward] * n_steps
+
+    if not is_timeout:
+        ucb_val = max(0.0, float(ucb_bonus))
+        pbrs_val = max(0.0, float(pbrs_coef))
+        phi_final = 1.0 if is_correct else float(final_evidence_phi)
+        for t in range(n_steps):
+            if ucb_val > 0.0:
+                returns[t] += ucb_val
+            if pbrs_val > 0.0:
+                phi_t = float(traj[t].get("evidence_phi", 0.0))
+                returns[t] += pbrs_val * (rem_discounts[t] * phi_final - phi_t)
     return returns
 
 
@@ -314,16 +455,43 @@ def compute_step_advantages(
     joule_lambda: float,
     no_force_trajectory: bool,
     uniform_returns: bool = False,
+    ucb_bonuses: Optional[List[float]] = None,
+    pbrs_coef: float = 0.0,
+    final_evidence_phis: Optional[List[float]] = None,
 ) -> Tuple[Optional[List[List[float]]], bool]:
     """
     Computes depth-aligned Dr. GRPO advantages A_{i,t} = G_{i,t} - mean(G_{.,t}).
     At depth t, the comparison cohort includes rollouts still active at step t
     plus rollouts already absorbed into a solved terminal state (G^abs = exp(0) = 1.0).
     """
+    n_trajs = len(trajectories)
+    ucb_list = list(ucb_bonuses) if ucb_bonuses is not None else [0.0] * n_trajs
+    phi_list = list(final_evidence_phis) if final_evidence_phis is not None else [0.0] * n_trajs
+    has_intrinsic = (float(pbrs_coef) > 0.0) or any(float(b) > 0.0 for b in ucb_list)
+
     if uniform_returns:
-        step_returns = [[r] * len(traj) for traj, r in zip(trajectories, rewards)]
+        step_returns = []
+        extrinsic_returns = []
+        for traj, r, corr, ub, fp in zip(trajectories, rewards, correct_flags, ucb_list, phi_list):
+            is_to = (not corr) and (r <= -0.20)
+            intr = 0.0
+            if not is_to:
+                intr += max(0.0, float(ub))
+                if float(pbrs_coef) > 0.0:
+                    tot_j = sum(max(0.0, float(s.get("step_joules", 0.0))) for s in traj)
+                    phi_f = 1.0 if corr else float(fp)
+                    intr += float(pbrs_coef) * (math.exp(-joule_lambda * tot_j) * phi_f)
+            step_returns.append([r + intr] * len(traj))
+            extrinsic_returns.append([r] * len(traj))
     else:
         step_returns = [
+            compute_causal_returns(
+                traj, r, corr, joule_lambda,
+                ucb_bonus=ub, pbrs_coef=pbrs_coef, final_evidence_phi=fp,
+            )
+            for traj, r, corr, ub, fp in zip(trajectories, rewards, correct_flags, ucb_list, phi_list)
+        ]
+        extrinsic_returns = [
             compute_causal_returns(traj, r, corr, joule_lambda)
             for traj, r, corr in zip(trajectories, rewards, correct_flags)
         ]
@@ -344,40 +512,62 @@ def compute_step_advantages(
     root_vals = [step_returns[i][0] for i in active_indices]
     root_mean = sum(root_vals) / len(root_vals)
     max_len = max(len(trajectories[i]) for i in active_indices)
+    is_timeout_flags = [
+        (not correct_flags[i]) and (rewards[i] <= -0.20) for i in range(n_trajs)
+    ]
+    all_failed_extrinsic = not any(correct_flags[i] for i in active_indices)
 
     step_advantages = [[0.0] * len(traj) for traj in trajectories]
     any_nonzero = False
 
     if uniform_returns:
-        all_failed_root = max(root_vals) <= 0.0
+        non_to_intrs = [
+            step_returns[i][0] - extrinsic_returns[i][0]
+            for i in active_indices
+            if not is_timeout_flags[i]
+        ]
+        mean_non_to_intr = (sum(non_to_intrs) / len(non_to_intrs)) if non_to_intrs else 0.0
         for i in active_indices:
             adv = step_returns[i][0] - root_mean
-            if all_failed_root:
-                adv = min(0.0, adv)
+            if all_failed_extrinsic:
+                if is_timeout_flags[i] or not has_intrinsic:
+                    adv = min(0.0, adv)
+                else:
+                    intr_i = step_returns[i][0] - extrinsic_returns[i][0]
+                    adv = min(adv, max(0.0, intr_i - mean_non_to_intr))
             step_advantages[i] = [adv] * len(trajectories[i])
             if abs(adv) >= 1e-8:
                 any_nonzero = True
     else:
         for t in range(max_len):
             cohort_vals = []
+            non_to_intrs_t = []
             for i in active_indices:
                 if t < len(trajectories[i]):
                     cohort_vals.append(step_returns[i][t])
+                    if not is_timeout_flags[i]:
+                        non_to_intrs_t.append(step_returns[i][t] - extrinsic_returns[i][t])
                 elif correct_flags[i]:
-                    cohort_vals.append(1.0)
+                    cohort_vals.append(1.0 + max(0.0, float(ucb_list[i])))
 
             if len(cohort_vals) >= 2:
                 baseline_t = sum(cohort_vals) / len(cohort_vals)
-                all_failed_t = max(cohort_vals) <= 0.0
+                all_failed_t = all_failed_extrinsic
             else:
                 baseline_t = root_mean
-                all_failed_t = max(root_vals) <= 0.0
+                all_failed_t = all_failed_extrinsic
+
+            mean_non_to_intr_t = (sum(non_to_intrs_t) / len(non_to_intrs_t)) if non_to_intrs_t else 0.0
 
             for i in active_indices:
                 if t < len(trajectories[i]):
                     adv = step_returns[i][t] - baseline_t
                     if all_failed_t:
-                        adv = min(0.0, adv)
+                        if is_timeout_flags[i] or not has_intrinsic:
+                            adv = min(0.0, adv)
+                        else:
+                            intr_it = step_returns[i][t] - extrinsic_returns[i][t]
+                            adv = min(adv, max(0.0, intr_it - mean_non_to_intr_t))
                     step_advantages[i][t] = adv
                     if abs(adv) >= 1e-8:
                         any_nonzero = True
@@ -530,6 +720,7 @@ def rollout_batch_parallel(
     use_action_mask: bool = False,
     use_kv_cache: bool = True,
     action_head: Optional[torch.nn.Module] = None,
+    ground_truths: Optional[List[Any]] = None,
 ):
     model.set_adapter("active_rl")
     model.eval()
@@ -589,6 +780,11 @@ def rollout_batch_parallel(
                         action_head=action_head,
                     )
 
+                    evidence_phi = (
+                        compute_evidence_potential(states[idx], ground_truths[idx])
+                        if ground_truths is not None
+                        else 0.0
+                    )
                     trajs[idx].append({
                         "step_i": step_i,
                         "prompt": prompt,
@@ -597,6 +793,7 @@ def rollout_batch_parallel(
                         "old_logprob": old_logp,
                         "valid_mask": valid_mask.cpu(),
                         "prev_joules": float(states[idx].get("total_joules", 0.0)),
+                        "evidence_phi": evidence_phi,
                     })
                     futures[idx] = pool.submit(engine.step, states[idx], act_id)
 
@@ -644,16 +841,14 @@ def grpo_loss(
     reference_mode: str = "adapter",
     action_head: Optional[torch.nn.Module] = None,
     metrics_out: Optional[Dict[str, float]] = None,
+    ucb_bonuses: Optional[List[float]] = None,
+    pbrs_coef: float = 0.0,
+    final_evidence_phis: Optional[List[float]] = None,
 ) -> Tuple[float, float, bool]:
     """
-    Computes clipped Dr. GRPO / DAPO policy-gradient loss with optional categorical KL
-    and always-on Shannon entropy regularization:
-      - Asymmetric Clip-Higher (`clip_eps_low=clip_eps`, `clip_eps_high=clip_eps_high`)
-        allows rare exploratory actions to gain probability faster on surprise wins.
-      - When `effective_kl_coef <= 0.0` and `action_head is None`, short-circuits the
-        reference-model forward pass completely (~30-40% faster updates for KL-free GRPO).
-      - When `ent_coef > 0.0`, subtracts `ent_coef * H(pi(.|s))` over valid actions to
-        maintain a soft entropy floor and prevent premature single-path collapse.
+    Computes clipped Dr. GRPO / DAPO policy-gradient loss with optional categorical KL,
+    always-on Shannon entropy regularization, annealed tool-signature UCB novelty, and
+    Ng et al. (1999) potential-based evidence-gain shaping (PBRS).
     """
     step_advantages, all_passed = compute_step_advantages(
         trajectories=trajectories,
@@ -662,6 +857,9 @@ def grpo_loss(
         joule_lambda=joule_lambda,
         no_force_trajectory=no_force_trajectory,
         uniform_returns=uniform_returns,
+        ucb_bonuses=ucb_bonuses,
+        pbrs_coef=pbrs_coef,
+        final_evidence_phis=final_evidence_phis,
     )
     if step_advantages is None:
         if metrics_out is not None:
@@ -1039,13 +1237,19 @@ def run_grpo_training_loop(
     num_gens = max(2, int(getattr(args, "num_generations", NUM_GENERATIONS)))
     clip_eps_high = getattr(args, "clip_eps_high", None)
     ent_coef = float(getattr(args, "ent_coef", 0.0))
+    ucb_coef = float(getattr(args, "ucb_coef", 0.0))
+    ucb_window = int(getattr(args, "ucb_window", 256))
+    ucb_anneal_steps = int(getattr(args, "ucb_anneal_steps", 1500))
+    pbrs_coef = float(getattr(args, "pbrs_coef", 0.0))
+    ucb_tracker = ToolSignatureUCB(window=ucb_window) if ucb_coef > 0.0 else None
     logger.info(
         "Beginning GRPO training (%s | action_head=%s | kv_cache=%s | action_mask=%s | force_traj=%s | "
-        "temp=%.2f | B=%d | G=%d | accum=%d | clip=[%.2f,%.2f] | kl=%.4f | ent=%.4f) across steps %d..%d...",
+        "temp=%.2f | B=%d | G=%d | accum=%d | clip=[%.2f,%.2f] | kl=%.4f | ent=%.4f | "
+        "ucb=%.4f(win=%d,ann=%d) | pbrs=%.4f) across steps %d..%d...",
         reference_mode, action_head is not None, use_kv_cache, args.use_action_mask,
         not args.no_force_trajectory, rollout_temp, batch_size, num_gens, args.gradient_accum,
         float(args.clip_eps), float(clip_eps_high if clip_eps_high is not None else args.clip_eps),
-        float(args.kl_coef), ent_coef,
+        float(args.kl_coef), ent_coef, ucb_coef, ucb_window, ucb_anneal_steps, pbrs_coef,
         args.start_step, args.total_steps,
     )
     optimizer.zero_grad()
@@ -1062,6 +1266,8 @@ def run_grpo_training_loop(
             batch_mean_ent = 0.0
             batch_correct = []
             batch_joules = []
+            batch_ucb_bonuses = []
+            batch_evidence_hits = []
             action_counts = {
                 "generate": 0, "keyword": 0, "dense": 0, "decompose": 0, "reason": 0
             }
@@ -1070,6 +1276,7 @@ def run_grpo_training_loop(
             lockstep_states = []
             forced_actions = []
             lockstep_samples = []
+            lockstep_gts = []
             for sample in batch_samples:
                 question = sample["question"]
                 ground_truth = sample.get("answers") or sample["answer"]
@@ -1078,6 +1285,7 @@ def run_grpo_training_loop(
                 lockstep_samples.append((question, ground_truth, dataset))
                 for g in range(num_gens):
                     lockstep_states.append(create_initial_state(question, sample["answer"], dataset=dataset))
+                    lockstep_gts.append(ground_truth)
                     forced_actions.append(
                         actions.ACTION_DEC_LLM
                         if g == 0 and not args.no_force_trajectory
@@ -1096,18 +1304,21 @@ def run_grpo_training_loop(
                 use_action_mask=args.use_action_mask,
                 use_kv_cache=use_kv_cache,
                 action_head=action_head,
+                ground_truths=lockstep_gts if pbrs_coef > 0.0 else None,
             )
 
             for sample_idx, (question, ground_truth, dataset) in enumerate(lockstep_samples):
                 start = sample_idx * num_gens
                 trajectories = lockstep_trajs[start : start + num_gens]
+                sample_final_states = lockstep_final_states[start : start + num_gens]
                 rewards = []
                 correct_flags = []
+                final_evidence_phis = []
 
                 for g, (traj, final_state, format_valid) in enumerate(
                     zip(
                         trajectories,
-                        lockstep_final_states[start : start + num_gens],
+                        sample_final_states,
                         lockstep_format_valid[start : start + num_gens],
                     ),
                     start=1,
@@ -1119,9 +1330,12 @@ def run_grpo_training_loop(
                         format_valid,
                         joule_lambda=args.joule_lambda,
                     )
+                    ev_phi = compute_evidence_potential(final_state, ground_truth) if pbrs_coef > 0.0 else 0.0
                     rewards.append(r)
                     correct_flags.append(is_correct)
+                    final_evidence_phis.append(ev_phi)
                     batch_correct.append(float(is_correct))
+                    batch_evidence_hits.append(ev_phi)
                     batch_joules.append(float(final_state.get("total_joules", 0.0)) if final_state else 0.0)
 
                     for t_step in traj:
@@ -1140,6 +1354,15 @@ def run_grpo_training_loop(
 
                     act_sequence = " -> ".join(str(t["action_id"]) for t in traj)
                     logger.info(f"  Gen {g}/{num_gens} | Path: [{act_sequence}] | Reward: {r:.3f}")
+
+                ucb_bonuses = (
+                    ucb_tracker.score_and_record_group(
+                        trajectories, rewards, correct_flags, step, ucb_coef, ucb_anneal_steps
+                    )
+                    if ucb_tracker is not None
+                    else [0.0] * len(trajectories)
+                )
+                batch_ucb_bonuses.extend(ucb_bonuses)
 
                 batch_rewards.extend(rewards)
                 loss_metrics: Dict[str, float] = {}
@@ -1162,6 +1385,9 @@ def run_grpo_training_loop(
                     reference_mode=reference_mode,
                     action_head=action_head,
                     metrics_out=loss_metrics,
+                    ucb_bonuses=ucb_bonuses,
+                    pbrs_coef=pbrs_coef,
+                    final_evidence_phis=final_evidence_phis,
                 )
                 if had_backward:
                     active_groups_in_window += 1
@@ -1197,6 +1423,9 @@ def run_grpo_training_loop(
             avg_steps = total_actions / max(1, len(batch_rewards))
             current_lr = float(optimizer.param_groups[0]["lr"])
 
+            mean_ucb = float(np.mean(batch_ucb_bonuses)) if batch_ucb_bonuses else 0.0
+            mean_ev_hit = float(np.mean(batch_evidence_hits)) if batch_evidence_hits else 0.0
+
             logger.info(
                 "\nStep [%d/%d] | Mean Batch Reward: %.3f | Acc: %.2f | Mean J: %.1f | Loss: %.4f | KL: %.4f | Ent: %.3f",
                 step + 1, args.total_steps, mean_reward, mean_acc, mean_joules, avg_loss, avg_kl, avg_ent,
@@ -1207,6 +1436,8 @@ def run_grpo_training_loop(
                 "train/loss": avg_loss,
                 "train/kl": avg_kl,
                 "train/entropy": avg_ent,
+                "train/ucb_bonus_mean": mean_ucb,
+                "train/pbrs_evidence_hit": mean_ev_hit,
                 "train/lr": current_lr,
                 "metrics/accuracy": mean_acc,
                 "metrics/mean_joules": mean_joules,
