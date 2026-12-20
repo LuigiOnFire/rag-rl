@@ -903,6 +903,52 @@ All 3 backbones trained with identical DAPO-style hyperparameters: `--joule_lamb
 2. **Genuine 4-Tool Query- & Dataset-Conditional Routing (`1.5B`):** Learned `[1]`, `[2->1]`, `[3->1]`, and `[2->4->3->1]` with `+9.3 pp` to `+19.5 pp` early-exit accuracy (`57.3%` Hotpot, `51.5%` SQuAD, `38.7%` NQ on single-hop exits), autonomously discovered dataset-specific dense retrieval `[3->1]` (`15.5%` NQ vs `8.5%` SQuAD vs `0.5%` Hotpot, matching where `[3->1]` beats `[2->1]` by `+9 pp`), and stayed completely loop-free (`3.16` steps, `0.0%` timeouts).
 3. **Inverted-U Director Scaling Law (`0.5B` < `3B` < `1.5B` in `E[R]`):** `0.5B` is under-capacity and collapses to `[2->1]` (`0.2%` MH); `3B` gets highest raw accuracy (`41.67%`, `+0.50 pp` over `v15c 3B` and `Fixed IRCoT`) but loses adaptivity (`100%` MH) and pays `96.3 J` router tax; **`1.5B`** hits the Pareto-optimal sweet spot (`54.3 J` router, `57.8%` adaptive MH, `12.8h` training).
 
+---
+
+## Phase 17 (v17): Intrinsic Exploration Ablation (`UCB`, `PBRS`, `UCB + PBRS`) on `1.5B` Director & Final Pareto Sweep (Commit `1aeddbf` | Jobs `74222`–`74225`+)
+
+### Algorithmic Additions (`1aeddbf`)
+* **Option 1 — Annealed Tool-Signature Count UCB (`src/rl/grpo_core.py: ToolSignatureUCB`):** Computes $\beta(t)/\sqrt{N_w(\text{sig}(\tau))+1}$ over a sliding window (`256`) of deduplicated canonical action signatures (collapsing consecutive repeats and capping length at `6` so retrieval loops cannot farm novelty), zeroed on timeouts and linearly annealed to `0.0` by `--ucb_anneal_steps 1500`.
+* **Option 2 — SMDP Potential-Based Evidence-Gain Shaping (`compute_evidence_potential`, `compute_causal_returns`):** Applies Ng et al. (1999) energy-discounted PBRS $\Delta G^{\text{PBRS}}_{i,t} = \beta(e^{-\lambda_J J_{t:T-1}} \Phi_{\text{eff}}(s_{\text{final}}) - \Phi(s_t))$ with training-only whole-word evidence potential $\Phi(s) \in \{0,1\}$ (ignoring `yes/no`), setting $\Phi_{\text{eff}}=1.0$ on solved trajectories (preserving exact parametric `[0]` > `[2->1]` energy ordering) and `0.0` on timeouts, with a timeout-safe all-failed advantage bound (`26/26` unit tests passing).
+
+### 4-Way Intrinsic Exploration Ablation (`1.5B DAPO-SFT`, Matched `λ = 2.5e-4`, Jobs `74222`–`74225`)
+* **`74222` (`UCB 0.04`, `14:16:01`), `74223` (`PBRS 0.08`, `14:24:35`), `74224` (`UCB 0.04 + PBRS 0.08`, `15:03:37`), `74225` (Live `N=600` Eval, `02:57:19`):** All COMPLETED `0:0` (`0.0%` timeouts). Output: `results/eval_thrifty_rag_v17_intrinsic_1.5b.json`.
+
+| Policy (`1.5B step_3000`, `λ=2.5e-4`, `N=600`) | Macro Acc | EM | F1 | Total J | Router J | Worker J | Steps | MH% | HP / SQ / NQ | **`E[R(2.5e-4)]`** | **`E[R(1e-4)]`** | **`E[R(5e-5)]`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Fixed IRCoT (`0 J` rtr, ref `72828`) | 41.17% | 37.33% | 48.63% | 654.6 J | 0.0 J | 654.6 J | 4.00 | 100.0% | 51.5 / 32.5 / 39.5 | `0.2907` | `0.3267` | `0.3396` |
+| v16 `1.5B` None (`72965`) | 40.33% | 37.00% | 47.49% | **539.4 J** | 54.3 J | **485.0 J** | 3.16 | 57.8% | 50.5 / 32.0 / 38.5 | `0.2928` | `0.3225` | `0.3329` |
+| v17 `1.5B` + UCB (`74222`) | 39.33% | 36.00% | 46.13% | 551.2 J | **51.9 J** | 499.3 J | 2.92 | 43.8% | 50.5 / 30.0 / 37.5 | `0.2820` | `0.3116` | `0.3220` |
+| v17 `1.5B` + PBRS (`74223`) | 41.33% | 37.50% | 48.40% | 708.9 J | 76.4 J | 632.5 J | 3.77 | 88.0% | 51.5 / 32.5 / 40.0 | `0.2875` | `0.3264` | `0.3403` |
+| **v17 `1.5B` + UCB + PBRS (`74224`) ★** | **42.33%** | **38.33%** | **49.17%** | **665.3 J** | 71.8 J | **593.5 J** | **3.57** | **78.7%** | **52.5 / 33.0 / 41.5** | **`0.3008`** | **`0.3384`** | **`0.3518`** |
+
+#### Key Scientific Findings (`74225`)
+1. **Super-Additive `UCB + PBRS` Synergy Breaks `E[R] > 0.300` & Beats `Fixed IRCoT` on All 3 Datasets:** `v17 1.5B + UCB + PBRS` (`step_3000`) beats `Fixed IRCoT` on HotpotQA (`52.5%` vs `51.5%`, **and strictly cheaper**: `547.7 J` vs `561.5 J`, with **`72.0%`** early-exit accuracy on 50 `[2->1]` queries!), SQuAD-Open (`33.0%` vs `32.5%`), and NQ-Open (`41.5%` vs `39.5%`, routing `21.5%` to `[3->1]` and tying `Fixed Decompose` at `2.07×` less energy). It achieves **`+2.00 pp`** over `None`, **`+3.00 pp`** over `UCB` alone, **`+1.00 pp` & `-44 J`** over `PBRS` alone, and matches `v15c 3B 1e-4` accuracy (`42.33%` vs `42.67%`) at **`-45.7%` lower live energy (`665 J` vs `1,225 J`)**.
+2. **Mechanistic Complementarity:** `UCB` alone expands `[3->1]` exploration broadly (`36.5%` NQ, `19.5%` SQuAD) without evidence filtering (`-1.0 pp`); `PBRS` alone boosts accuracy (`+1.0 pp`) but over-commits to multi-hop (`88%` MH, `709 J`). Combined, `UCB` keeps `[3->1]` and early-exit `[2->1]` alive while `PBRS` filters them by genuine evidence discovery.
+
+### Phase 17b: `1.5B` `UCB + PBRS` Pareto Sweep & `1.5B` GRPO-Zero + `UCB + PBRS` Ablation (Jobs `74844`–`74848`)
+* **Training Runs (all COMPLETED `0:0`, `3,000` steps, `0.0%` eval timeouts):**
+  * **`74844`** (`1.5B` SFT + UCB + PBRS, `λ = 1.0e-4`, `20:02:32`), **`74845`** (`λ = 6.0e-4`, `12:38:03`), **`74846`** (`λ = 3.0e-3`, `09:51:08`).
+  * **`74847`** (`1.5B` **GRPO-Zero** + UCB + PBRS, `λ = 2.5e-4`, zero-init 9-action head, `kl=0.0`, `ent=0.005`, `31:22:36`).
+* **`74848` (`06_eval_v17_pareto`, `03:01:40`, COMPLETED `0:0`):** Live single-GPU CodeCarbon `N=600` (`200 × 3`, `seed=42`) evaluation → `results/eval_thrifty_rag_v17_1.5b_pareto_and_zero.json` (with exact per-query `E[R(λ)]` below):
+
+| Policy (`1.5B step_3000`, `N=600`) | Macro Acc | EM | F1 | Total J | Router J | Worker J | Steps | MH% | HP / SQ / NQ | Exact `E[R(2.5e-4)]` | Exact `E[R(1e-4)]` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Fixed `[2 -> 1]` (`0 J` rtr, ref `72828`) | 35.67% | 32.67% | 42.40% | 279.6 J | 0.0 J | 279.6 J | 2.00 | 0.0% | 48.0 / 32.0 / 27.0 | `0.2707` | `0.2835` |
+| Fixed IRCoT (`0 J` rtr, ref `72828`) | 41.17% | 37.33% | 48.63% | 654.6 J | 0.0 J | 654.6 J | 4.00 | 100.0% | 51.5 / 32.5 / 39.5 | `0.2927` | `0.3276` |
+| v17 `1.5B` SFT + U+P `λ=3.0e-3` (`74846`) | 35.00% | 31.83% | 41.77% | 277.2 J | 35.4 J | 241.9 J | 1.97 | 0.0% | 46.5 / 31.5 / 27.0 | `0.2637` | `0.2763` |
+| v17 `1.5B` SFT + U+P `λ=6.0e-4` (`74845`) | 36.17% | 33.00% | 42.93% | 284.4 J | 36.5 J | 247.9 J | 2.00 | 0.0% | 48.0 / 31.5 / 29.0 | `0.2746` | `0.2884` |
+| **v17 `1.5B` SFT + U+P `λ=2.5e-4` (`74224`) ★** | **42.33%** | 38.33% | 49.17% | 665.3 J | 71.8 J | 593.5 J | 3.57 | 78.7% | **52.5** / 33.0 / 41.5 | **`0.3045`** | **`0.3399`** |
+| v17 `1.5B` SFT + U+P `λ=1.0e-4` (`74844`) | 42.17% | 38.33% | **49.36%** | 760.4 J | 74.2 J | 686.2 J | 3.97 | 94.5% | 52.0 / 32.0 / **42.5** | `0.2940` | `0.3337` |
+| **v17 `1.5B` GRPO-Zero + U+P `λ=2.5e-4` (`74847`) ★** | **41.67%** | **39.00%** | **49.32%** | **589.5 J** | **54.9 J** | **534.5 J** | **3.12** | 100.0% | 50.5 / **35.5** / 39.0 | **`0.3025`** | **`0.3350`** |
+
+#### Key Scientific Findings (`74848`)
+1. **Breakthrough SFT-Free Discovery (`74847` Strictly Dominates `Fixed IRCoT`):** With zero SFT demonstrations, `1.5B GRPO-Zero + UCB + PBRS` (`step_3000`) cured `v15d 3B`'s `17.7%` looping (`0.8%` step-15 hits, `0.0%` timeouts) and autonomously invented **`[3 -> 2 -> 1]` (`RET_VEC → RET_KEY → GEN_LLM`)** on `582/600` (`97%`) queries — a 3-step Dense-then-Sparse hybrid chain absent from the Waterfall Oracle. It strictly Pareto-dominates `Fixed IRCoT` on **Accuracy (`+0.50 pp`), EM (`+1.67 pp`, `39.00%` best on `1.5B`), F1 (`+0.69 pp`), and live Total Energy (`589.5 J` vs `654.6 J`, `-10.0%`, paired bootstrap `p < 0.0001`)**, achieving standout SQuAD-Open performance (`35.5%` Acc / `34.0%` EM) and exact `E[R(2.5e-4)] = 0.3025` (`-75.8 J` cheaper than `74224` at `-0.0020` `E[R]`).
+2. **SFT vs. GRPO-Zero Mechanistic Split:** SFT warm-start (`74224`) enables **query-adaptive multi-tool routing** (`[2->1]`, `[3->1]`, `[2->4->3->1]`, `78.7%` MH, `72%` early-exit precision on HotpotQA) by seeding `[4] RSN_SLM` bridge reasoning; SFT-free RL (`74847`) bypasses `[4] RSN_SLM` (`2.4%` tail actions) and converges onto a lean 3-step hybrid retrieval chain (`[3->2->1]`).
+3. **Sharp `1.5B + UCB + PBRS` Phase Transition:** `λ=6.0e-4` (`74845`) crossed past the adaptive cliff (`0%` MH, `284.4 J`, `36.17%`), `λ=3.0e-3` (`74846`) pruned 18 HotpotQA queries to `[1]` without reaching `[2->0]` (`35.00% @ 277.2 J`), and `λ=1.0e-4` (`74844`) achieved the highest NQ accuracy (`42.5%`) but over-escalated SQuAD (`95%` MH, `835 J`). A single fill-in run at `λ=4.0e-4` is queued to capture the `~450–500 J` adaptive knee on `1.5B + UCB + PBRS`.
+
+
+
 
 
 

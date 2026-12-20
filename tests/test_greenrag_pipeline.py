@@ -1278,6 +1278,234 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertLessEqual(advs[1][0], 0.0) # plain fail does NOT profit from sibling timeout
         self.assertLess(advs[2][0], 0.0)      # timeout strictly penalized
 
+    def test_step_cost_proxy_rl_baseline(self):
+        import ast
+        import math
+        from src.rl import grpo_core
+
+        lam = 2.5e-4
+        proxy = 150.0
+        st_cheap = {"answer": "Paris", "status": "SOLVED", "total_joules": 100.0, "history": [{}, {}]}
+        st_heavy = {"answer": "Paris", "status": "SOLVED", "total_joules": 450.0, "history": [{}, {}]}
+
+        # Physical Joules: cheap 2-step strictly beats heavy 2-step
+        r_cheap_phys, ok1 = grpo_core.compute_reward(st_cheap, "Paris", "Capital of France?", True, lam)
+        r_heavy_phys, ok2 = grpo_core.compute_reward(st_heavy, "Paris", "Capital of France?", True, lam)
+        self.assertTrue(ok1 and ok2)
+        self.assertGreater(r_cheap_phys, r_heavy_phys)
+
+        # Step-count proxy: identical hop count => identical reward regardless of hardware Joules
+        r_cheap_prox, _ = grpo_core.compute_reward(
+            st_cheap, "Paris", "Capital of France?", True, lam, step_cost_proxy=proxy, num_steps=2
+        )
+        r_heavy_prox, _ = grpo_core.compute_reward(
+            st_heavy, "Paris", "Capital of France?", True, lam, step_cost_proxy=proxy, num_steps=2
+        )
+        self.assertAlmostEqual(r_cheap_prox, math.exp(-lam * proxy * 2), places=9)
+        self.assertAlmostEqual(r_cheap_prox, r_heavy_prox, places=9)
+
+        # Shorter hop count still strictly beats longer hop count under proxy
+        r_4step_prox, _ = grpo_core.compute_reward(
+            st_cheap, "Paris", "Capital of France?", True, lam, step_cost_proxy=proxy, num_steps=4
+        )
+        self.assertGreater(r_cheap_prox, r_4step_prox)
+
+        # Causal return-to-go under proxy ignores per-step physical Joule differences
+        t_cheap = [{"step_joules": 40.0, "evidence_phi": 0.0}, {"step_joules": 60.0, "evidence_phi": 1.0}]
+        t_heavy = [{"step_joules": 180.0, "evidence_phi": 0.0}, {"step_joules": 270.0, "evidence_phi": 1.0}]
+        g_cheap = grpo_core.compute_causal_returns(t_cheap, r_cheap_prox, True, lam, step_cost_proxy=proxy)
+        g_heavy = grpo_core.compute_causal_returns(t_heavy, r_heavy_prox, True, lam, step_cost_proxy=proxy)
+        self.assertAlmostEqual(g_cheap[0], math.exp(-lam * proxy * 2), places=9)
+        self.assertAlmostEqual(g_cheap[1], math.exp(-lam * proxy * 1), places=9)
+        self.assertEqual(g_cheap, g_heavy)
+
+        # Equal-length solved pair has zero advantage variance under proxy (returns None)
+        adv_prox, _ = grpo_core.compute_step_advantages(
+            [t_cheap, t_heavy], [r_cheap_prox, r_heavy_prox], [True, True],
+            lam, no_force_trajectory=True, step_cost_proxy=proxy,
+        )
+        self.assertIsNone(adv_prox)
+
+        # Syntax check for updated training scripts
+        for script_rel in ("scripts/05_train_grpo.py", "scripts/05b_train_grpo_zero.py"):
+            ast.parse((REPO_ROOT / script_rel).read_text(encoding="utf-8"))
+
+    def test_adaptive_rag_classifier_and_rollout(self):
+        import ast
+        import contextlib
+        import importlib.util
+        import types
+        import torch
+        from src.baselines import adaptive_rag
+
+        # 1. Silver labeling picks cheapest correct tier (0 < 1 < 2), respects prior/drop fallback
+        self.assertEqual(adaptive_rag.select_adaptive_tier_label({0: True, 1: True, 2: True}, "hotpot"), 0)
+        self.assertEqual(adaptive_rag.select_adaptive_tier_label({0: False, 1: True, 2: True}, "hotpot"), 1)
+        self.assertEqual(adaptive_rag.select_adaptive_tier_label({0: False, 1: False, 2: True}, "squad"), 2)
+        self.assertEqual(adaptive_rag.select_adaptive_tier_label({0: False, 1: False, 2: False}, "squad", "prior"), 1)
+        self.assertEqual(adaptive_rag.select_adaptive_tier_label({0: False, 1: False, 2: False}, "hotpot", "prior"), 2)
+        self.assertIsNone(adaptive_rag.select_adaptive_tier_label({0: False, 1: False, 2: False}, "hotpot", "drop"))
+
+        # 2. End-to-end rollout_adaptive_rag tracks router Joules and dispatches predicted tier
+        class _DummyBackbone:
+            def __call__(self, input_ids, attention_mask=None, use_cache=False):
+                # Shape [1, 3, 4] represented via simple nested tensor/list compatible with stub & real torch
+                class _FakeHidden:
+                    shape = (1, 3, 4)
+
+                    def __getitem__(self, key):
+                        return torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+                return types.SimpleNamespace(last_hidden_state=_FakeHidden())
+
+        class _DummyModel:
+            def __init__(self):
+                self.model = _DummyBackbone()
+
+            def eval(self):
+                return self
+
+        class _DummyHead:
+            def eval(self):
+                return self
+
+            def __call__(self, hidden):
+                return torch.tensor([[0.1, 5.0, 0.2]])  # predicts tier 1 (fixed_2_1)
+
+        head = _DummyHead()
+        dummy_model = _DummyModel()
+
+        spec = importlib.util.spec_from_file_location("eval06_adapt", REPO_ROOT / "scripts/06_eval_checkpoints.py")
+        eval06 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(eval06)
+
+        class _DummyTok:
+            def __call__(self, prompt, return_tensors="pt", truncation=True, max_length=512):
+                self.last_prompt = prompt
+                return types.SimpleNamespace(
+                    to=lambda dev: {"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": torch.tensor([[1, 1, 1]])}
+                )
+
+        class _FakeEngine:
+            offline_energy = False
+
+            @contextlib.contextmanager
+            def track_energy(self, task_name):
+                yield {"cost": 9.5}
+
+            def step(self, state, aid):
+                st = dict(state)
+                st["total_joules"] = float(st.get("total_joules", 0.0)) + 100.0
+                if aid == 1:
+                    st["answer"] = "Paris"
+                    st["status"] = "SOLVED"
+                return st
+
+        tok = _DummyTok()
+        init_st = {"question": "What is the capital of France?", "answer": "Paris", "dataset": "squad", "total_joules": 0.0}
+        aids, fin, ok = eval06.rollout_adaptive_rag(
+            dummy_model, head, tok, _FakeEngine(), init_st, torch.device("cpu")
+        )
+        self.assertTrue(ok)
+        self.assertIn("What is the capital of France?", tok.last_prompt)
+        self.assertNotIn("squad", tok.last_prompt.lower())  # strictly query-only, no dataset leak
+        self.assertEqual(aids, [2, 1])  # tier 1 -> fixed_2_1
+        self.assertEqual(fin["adaptive_tier"], 1)
+        self.assertAlmostEqual(fin["router_joules"], 9.5, places=6)
+        self.assertAlmostEqual(fin["total_joules"], 209.5, places=6)
+
+        ast.parse((REPO_ROOT / "scripts/05c_train_adaptive_rag.py").read_text(encoding="utf-8"))
+
+    def test_crag_cascade_and_ircot_abstention_baseline(self):
+        import contextlib
+        import importlib.util
+        from unittest import mock
+        from src.agent import workers
+
+        # 1. CRAG grade parser handles INCORRECT vs CORRECT cleanly
+        self.assertEqual(workers.parse_crag_grade("INCORRECT"), "INCORRECT")
+        self.assertEqual(workers.parse_crag_grade("Verdict: incorrect — missing bridge entity"), "INCORRECT")
+        self.assertEqual(workers.parse_crag_grade("CORRECT"), "CORRECT")
+        self.assertEqual(workers.parse_crag_grade("ambiguous."), "AMBIGUOUS")
+        self.assertEqual(workers.parse_crag_grade(""), "AMBIGUOUS")
+
+        spec = importlib.util.spec_from_file_location("eval06_crag", REPO_ROOT / "scripts/06_eval_checkpoints.py")
+        eval06 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(eval06)
+
+        class _FakeCragEngine:
+            offline_energy = False
+
+            def __init__(self, first_answer="Paris"):
+                self.first_answer = first_answer
+                self.gen_calls = 0
+
+            @contextlib.contextmanager
+            def track_energy(self, task_name):
+                yield {"cost": 45.0}
+
+            def step(self, state, aid):
+                st = dict(state)
+                st["total_joules"] = float(st.get("total_joules", 0.0)) + 100.0
+                if aid == 2:
+                    st["documents"] = [{"title": "Doc1", "content": "Evidence"}]
+                elif aid == 1:
+                    self.gen_calls += 1
+                    st["answer"] = self.first_answer if self.gen_calls == 1 else "Recovered Answer"
+                    st["status"] = "SOLVED"
+                return st
+
+        init_st = {"question": "Q?", "answer": "Paris", "dataset": "hotpot", "total_joules": 0.0, "documents": []}
+
+        # CORRECT + confident answer -> [2, 1]
+        with mock.patch.object(eval06, "grade_retrieval_sufficiency", return_value=("CORRECT", "CORRECT")):
+            aids, fin, ok = eval06.rollout_crag_cascade(_FakeCragEngine("Paris"), init_st)
+        self.assertTrue(ok)
+        self.assertEqual(aids, [2, 1])
+        self.assertAlmostEqual(fin["router_joules"], 45.0, places=6)
+        self.assertAlmostEqual(fin["total_joules"], 245.0, places=6)
+
+        # CORRECT + abstention fallback -> [2, 1, 4, 3, 1]
+        with mock.patch.object(eval06, "grade_retrieval_sufficiency", return_value=("CORRECT", "CORRECT")):
+            aids, fin, ok = eval06.rollout_crag_cascade(_FakeCragEngine("Not provided in context"), init_st)
+        self.assertEqual(aids, [2, 1, 4, 3, 1])
+        self.assertEqual(fin["answer"], "Recovered Answer")
+
+        # AMBIGUOUS -> [2, 3, 1]
+        with mock.patch.object(eval06, "grade_retrieval_sufficiency", return_value=("AMBIGUOUS", "AMBIGUOUS")):
+            aids, fin, ok = eval06.rollout_crag_cascade(_FakeCragEngine("Paris"), init_st)
+        self.assertEqual(aids, [2, 3, 1])
+
+        # INCORRECT -> [2, 4, 3, 1]
+        with mock.patch.object(eval06, "grade_retrieval_sufficiency", return_value=("INCORRECT", "INCORRECT")):
+            aids, fin, ok = eval06.rollout_crag_cascade(_FakeCragEngine("Paris"), init_st)
+        self.assertEqual(aids, [2, 4, 3, 1])
+
+        # Zero-overhead [2->1] -> IRCoT abstention cascade synthesis
+        rec_21 = [
+            {
+                "q_idx": 0, "dataset": "hotpot", "label": "Fixed [2 -> 1]", "question": "Q?",
+                "ground_truth": "A", "prediction": "Insufficient information", "action_ids": [2, 1],
+                "path_str": "2 -> 1", "num_steps": 2, "is_multi_hop": False, "has_decompose": False,
+                "is_timeout": False, "is_correct": False, "em": 0.0, "f1": 0.0,
+                "joules": 200.0, "latency_sec": 1.0, "power_watts": 200.0,
+            }
+        ]
+        rec_ircot = [
+            {
+                "q_idx": 0, "dataset": "hotpot", "label": "IRCoT", "question": "Q?",
+                "ground_truth": "A", "prediction": "A", "action_ids": [2, 4, 3, 1],
+                "path_str": "2 -> 4 -> 3 -> 1", "num_steps": 4, "is_multi_hop": True, "has_decompose": False,
+                "is_timeout": False, "is_correct": True, "em": 1.0, "f1": 1.0,
+                "joules": 600.0, "latency_sec": 3.0, "power_watts": 200.0,
+            }
+        ]
+        summ, recs = eval06.build_abstention_cascade_baseline("hotpot", rec_21, rec_ircot, escalation_name="IRCoT")
+        self.assertEqual(summ["label"], "Heuristic Cascade ([2->1] -> IRCoT)")
+        self.assertTrue(recs[0]["is_correct"])
+        self.assertFalse(recs[0]["has_decompose"])
+        self.assertAlmostEqual(recs[0]["joules"], 800.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

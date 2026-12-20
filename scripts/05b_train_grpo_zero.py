@@ -20,6 +20,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 sys.path.append(os.getcwd())
 
 from src.agent.actions import build_action_mask, get_valid_action_mask
+from src.env import cost_table as cost_table_mod
 from src.rl.grpo_core import (
     ACTION_HEAD_FILENAME,
     BATCH_SIZE,
@@ -128,6 +129,8 @@ def main():
     parser.add_argument("--no-kv-cache", "--no_kv_cache", dest="no_kv_cache", action="store_true", help="Disable prefix KV-cache reuse during rollouts")
     parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank for fresh GRPO-Zero adapter")
     parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha for fresh GRPO-Zero adapter")
+    parser.add_argument("--base_model", type=str, default=None, help="Optional HF Director backbone ID (defaults to DIRECTOR_MODEL env var)")
+    parser.add_argument("--cost_table_path", type=str, default=None, help="Optional path to calibrated cost_table JSON (e.g., per-backbone router calibration)")
     # Contingency mechanisms (disabled by default per RESEARCH_PLAN.md Section 3)
     parser.add_argument(
         "--use-action-mask",
@@ -174,6 +177,16 @@ def main():
         action="store_true",
         help="Ablation: keep kl_coef active even on all-pass rollout groups",
     )
+    parser.add_argument(
+        "--step-cost-proxy",
+        "--step_cost_proxy",
+        dest="step_cost_proxy",
+        type=float,
+        nargs="?",
+        const=150.0,
+        default=0.0,
+        help="Baseline ablation: replace physical step Joules with a flat per-step hop proxy cost (default: 0.0=disabled; flag alone uses 150.0)",
+    )
 
     args = parser.parse_args()
 
@@ -185,14 +198,21 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL_ID)
+    if args.cost_table_path:
+        os.environ["COST_TABLE_PATH"] = args.cost_table_path
+        cost_table_mod.COST_TABLE_PATH = args.cost_table_path
+        cost_table_mod.reload_cost_table(args.cost_table_path)
+        logger.info("Using custom calibrated cost table: %s", args.cost_table_path)
+
+    base_model_id = args.base_model or BASE_MODEL_ID
+    tokenizer = AutoTokenizer.from_pretrained(base_model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
-    logger.info("Loading Base Model in native BF16 (GRPO-Zero): %s...", BASE_MODEL_ID)
+    logger.info("Loading Base Model in native BF16 (GRPO-Zero): %s...", base_model_id)
     base_model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL_ID,
+        base_model_id,
         torch_dtype=torch.bfloat16,
         device_map="auto",
     )

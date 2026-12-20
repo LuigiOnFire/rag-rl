@@ -261,6 +261,8 @@ def compute_reward(
     question,
     format_valid,
     joule_lambda,
+    step_cost_proxy: Optional[float] = None,
+    num_steps: Optional[int] = None,
     **kwargs,
 ) -> Tuple[float, bool]:
     if final_state is None or not format_valid:
@@ -272,13 +274,19 @@ def compute_reward(
     if not final_answer or status not in ("SOLVED", "FAILED"):
         return -0.25, False
 
-    total_joules = max(0.0, float(final_state.get("total_joules", 0.0)))
+    proxy_val = float(step_cost_proxy) if step_cost_proxy is not None else 0.0
+    if proxy_val > 0.0:
+        steps = num_steps if num_steps is not None else len(final_state.get("history") or [])
+        effective_cost = proxy_val * max(1, int(steps))
+    else:
+        effective_cost = max(0.0, float(final_state.get("total_joules", 0.0)))
+
     final_answer = final_state.get("answer") or ""
     is_correct, _reason = _judge.judge(final_answer, ground_truth, question)
 
     if is_correct:
-        # Energy-discounted SMDP terminal return: strictly in (0, 1] for all lambda > 0, J >= 0
-        reward = math.exp(-joule_lambda * total_joules)
+        # Energy-discounted SMDP terminal return (or uniform hop-count proxy when step_cost_proxy > 0)
+        reward = math.exp(-joule_lambda * effective_cost)
         return reward, True
     # Equal flat penalty for all failures: avoids discouraging exploratory multi-hop/decomposition
     return -0.10, False
@@ -408,14 +416,16 @@ def compute_causal_returns(
     ucb_bonus: float = 0.0,
     pbrs_coef: float = 0.0,
     final_evidence_phi: float = 0.0,
+    step_cost_proxy: Optional[float] = None,
 ) -> List[float]:
     """
     Computes Energy-Discounted SMDP Bellman causal return-to-go G_{i,t} for each step t:
-      - Extrinsic: exp(-joule_lambda * sum_{k=t}^{T-1} J_{i,k}) for solved trajectories,
+      - Extrinsic: exp(-joule_lambda * sum_{k=t}^{T-1} c_{i,k}) for solved trajectories
+        (where c_{i,k} is physical step_joules, or flat `step_cost_proxy` for the hop-count proxy baseline),
         flat `root_reward` (-0.10 fail / -0.25 timeout) for failed trajectories.
       - Optional intrinsic (non-timeout trajectories only):
           + ucb_bonus  (annealed deduplicated tool-signature count UCB)
-          + pbrs_coef * (exp(-joule_lambda * J_{t:T-1}) * Phi_eff(s_final) - Phi(s_t))
+          + pbrs_coef * (exp(-joule_lambda * C_{t:T-1}) * Phi_eff(s_final) - Phi(s_t))
         where Phi_eff(s_final) = 1.0 if is_correct else final_evidence_phi so exact
         energy ordering among solved trajectories (including parametric [0]/[1]) is preserved.
     """
@@ -424,11 +434,13 @@ def compute_causal_returns(
         return []
 
     is_timeout = (not is_correct) and (root_reward <= -0.20)
+    proxy_val = float(step_cost_proxy) if step_cost_proxy is not None else 0.0
     rem_discounts = [1.0] * n_steps
-    remaining_joules = 0.0
+    remaining_cost = 0.0
     for t in range(n_steps - 1, -1, -1):
-        remaining_joules += max(0.0, float(traj[t].get("step_joules", 0.0)))
-        rem_discounts[t] = math.exp(-joule_lambda * remaining_joules)
+        step_c = proxy_val if proxy_val > 0.0 else max(0.0, float(traj[t].get("step_joules", 0.0)))
+        remaining_cost += step_c
+        rem_discounts[t] = math.exp(-joule_lambda * remaining_cost)
 
     if is_correct:
         returns = list(rem_discounts)
@@ -458,6 +470,7 @@ def compute_step_advantages(
     ucb_bonuses: Optional[List[float]] = None,
     pbrs_coef: float = 0.0,
     final_evidence_phis: Optional[List[float]] = None,
+    step_cost_proxy: Optional[float] = None,
 ) -> Tuple[Optional[List[List[float]]], bool]:
     """
     Computes depth-aligned Dr. GRPO advantages A_{i,t} = G_{i,t} - mean(G_{.,t}).
@@ -468,6 +481,7 @@ def compute_step_advantages(
     ucb_list = list(ucb_bonuses) if ucb_bonuses is not None else [0.0] * n_trajs
     phi_list = list(final_evidence_phis) if final_evidence_phis is not None else [0.0] * n_trajs
     has_intrinsic = (float(pbrs_coef) > 0.0) or any(float(b) > 0.0 for b in ucb_list)
+    proxy_val = float(step_cost_proxy) if step_cost_proxy is not None else 0.0
 
     if uniform_returns:
         step_returns = []
@@ -478,9 +492,13 @@ def compute_step_advantages(
             if not is_to:
                 intr += max(0.0, float(ub))
                 if float(pbrs_coef) > 0.0:
-                    tot_j = sum(max(0.0, float(s.get("step_joules", 0.0))) for s in traj)
+                    tot_c = (
+                        proxy_val * len(traj)
+                        if proxy_val > 0.0
+                        else sum(max(0.0, float(s.get("step_joules", 0.0))) for s in traj)
+                    )
                     phi_f = 1.0 if corr else float(fp)
-                    intr += float(pbrs_coef) * (math.exp(-joule_lambda * tot_j) * phi_f)
+                    intr += float(pbrs_coef) * (math.exp(-joule_lambda * tot_c) * phi_f)
             step_returns.append([r + intr] * len(traj))
             extrinsic_returns.append([r] * len(traj))
     else:
@@ -488,11 +506,12 @@ def compute_step_advantages(
             compute_causal_returns(
                 traj, r, corr, joule_lambda,
                 ucb_bonus=ub, pbrs_coef=pbrs_coef, final_evidence_phi=fp,
+                step_cost_proxy=step_cost_proxy,
             )
             for traj, r, corr, ub, fp in zip(trajectories, rewards, correct_flags, ucb_list, phi_list)
         ]
         extrinsic_returns = [
-            compute_causal_returns(traj, r, corr, joule_lambda)
+            compute_causal_returns(traj, r, corr, joule_lambda, step_cost_proxy=step_cost_proxy)
             for traj, r, corr in zip(trajectories, rewards, correct_flags)
         ]
 
@@ -844,6 +863,7 @@ def grpo_loss(
     ucb_bonuses: Optional[List[float]] = None,
     pbrs_coef: float = 0.0,
     final_evidence_phis: Optional[List[float]] = None,
+    step_cost_proxy: Optional[float] = None,
 ) -> Tuple[float, float, bool]:
     """
     Computes clipped Dr. GRPO / DAPO policy-gradient loss with optional categorical KL,
@@ -860,6 +880,7 @@ def grpo_loss(
         ucb_bonuses=ucb_bonuses,
         pbrs_coef=pbrs_coef,
         final_evidence_phis=final_evidence_phis,
+        step_cost_proxy=step_cost_proxy,
     )
     if step_advantages is None:
         if metrics_out is not None:
@@ -1241,15 +1262,18 @@ def run_grpo_training_loop(
     ucb_window = int(getattr(args, "ucb_window", 256))
     ucb_anneal_steps = int(getattr(args, "ucb_anneal_steps", 1500))
     pbrs_coef = float(getattr(args, "pbrs_coef", 0.0))
+    step_cost_proxy_raw = float(getattr(args, "step_cost_proxy", 0.0) or 0.0)
+    step_cost_proxy = step_cost_proxy_raw if step_cost_proxy_raw > 0.0 else None
     ucb_tracker = ToolSignatureUCB(window=ucb_window) if ucb_coef > 0.0 else None
     logger.info(
         "Beginning GRPO training (%s | action_head=%s | kv_cache=%s | action_mask=%s | force_traj=%s | "
         "temp=%.2f | B=%d | G=%d | accum=%d | clip=[%.2f,%.2f] | kl=%.4f | ent=%.4f | "
-        "ucb=%.4f(win=%d,ann=%d) | pbrs=%.4f) across steps %d..%d...",
+        "ucb=%.4f(win=%d,ann=%d) | pbrs=%.4f | step_proxy=%s) across steps %d..%d...",
         reference_mode, action_head is not None, use_kv_cache, args.use_action_mask,
         not args.no_force_trajectory, rollout_temp, batch_size, num_gens, args.gradient_accum,
         float(args.clip_eps), float(clip_eps_high if clip_eps_high is not None else args.clip_eps),
         float(args.kl_coef), ent_coef, ucb_coef, ucb_window, ucb_anneal_steps, pbrs_coef,
+        f"{step_cost_proxy:.1f}" if step_cost_proxy is not None else "off(physical_J)",
         args.start_step, args.total_steps,
     )
     optimizer.zero_grad()
@@ -1329,6 +1353,8 @@ def run_grpo_training_loop(
                         question,
                         format_valid,
                         joule_lambda=args.joule_lambda,
+                        step_cost_proxy=step_cost_proxy,
+                        num_steps=len(traj),
                     )
                     ev_phi = compute_evidence_potential(final_state, ground_truth) if pbrs_coef > 0.0 else 0.0
                     rewards.append(r)
@@ -1388,6 +1414,7 @@ def run_grpo_training_loop(
                     ucb_bonuses=ucb_bonuses,
                     pbrs_coef=pbrs_coef,
                     final_evidence_phis=final_evidence_phis,
+                    step_cost_proxy=step_cost_proxy,
                 )
                 if had_backward:
                     active_groups_in_window += 1
@@ -1536,6 +1563,8 @@ def run_grpo_training_loop(
                             eval_sample["question"],
                             format_valid,
                             joule_lambda=args.joule_lambda,
+                            step_cost_proxy=step_cost_proxy,
+                            num_steps=len(traj),
                         )
                         eval_rewards.append(eval_r)
                         eval_accuracy += float(is_correct)

@@ -169,6 +169,16 @@ def main():
         action="store_true",
         help="Ablation: keep kl_coef active even on all-pass rollout groups",
     )
+    parser.add_argument(
+        "--step-cost-proxy",
+        "--step_cost_proxy",
+        dest="step_cost_proxy",
+        type=float,
+        nargs="?",
+        const=150.0,
+        default=0.0,
+        help="Baseline ablation: replace physical step Joules with a flat per-step hop proxy cost (default: 0.0=disabled; flag alone uses 150.0)",
+    )
 
     args = parser.parse_args()
 

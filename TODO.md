@@ -23,3 +23,17 @@ D) Maybe (NOW IMPLEMENTED FOR GRPO-ZERO SALVAGE)
 2) [DONE] KL-free GRPO cleanup (Dr. GRPO / DAPO formulation):
    - Set `--kl_coef 0.0` default on GRPO-Zero (`05b`), supported `--kl_coef 0.0` + `--ent_coef` + `--sft_model_path` on GRPO-SFT (`05`).
    - Short-circuited the reference-model forward pass in `src/rl/grpo_core.py` when `effective_kl_coef <= 0.0` (~30–40% faster backward updates for KL-free GRPO-SFT).
+
+E) Stack-Matched Paper Baselines (Implemented — Ready to Launch on HPC)
+1) [IMPLEMENTED] Proxy-Optimized RL Baseline (`Step-Count` Penalty instead of Physical Joules):
+   - Added `--step-cost-proxy` (default `150.0` when enabled) to `src/rl/grpo_core.py`, `scripts/05_train_grpo.py`, and `scripts/05b_train_grpo_zero.py`, replacing physical `step_joules` with a flat per-step constant (hop-count proxy, analogous to DeepRAG).
+   - Ready to train one matched `1.5B DAPO-SFT + UCB + PBRS` run and evaluate live with CodeCarbon in `06_eval_checkpoints.py` to prove hardware-grounded Joule optimization outperforms software hop-count proxies on identical workers and corpora.
+2) [IMPLEMENTED] Stack-Matched `Adaptive-RAG` Baseline (Pre-Execution Query-Only Complexity Router):
+   - Implemented `src/baselines/adaptive_rag.py`, `scripts/05c_train_adaptive_rag.py`, and `hpc/run_05c_train_adaptive_rag.sbatch` to silver-label `train` splits (zero overlap with `validation`) and fine-tune a `Qwen/Qwen2.5-1.5B-Instruct` LoRA + 3-class complexity head predicting *No Retrieval (`[1]`)* vs. *Single-Hop (`[2->1]`)* vs. *Multi-Hop (`Fixed IRCoT`)*.
+   - Integrated `--adaptive-rag-ckpt` into `scripts/06_eval_checkpoints.py` to profile classifier inference + routed pipeline end-to-end under live CodeCarbon.
+3) [IMPLEMENTED] Abstention / CRAG-Style Confidence-Gated Cascade:
+   - Added `grade_retrieval_sufficiency` / `parse_crag_grade` (`src/agent/workers.py`), live `--eval-crag` (`rollout_crag_cascade` in `scripts/06_eval_checkpoints.py`: `[2]` -> SLM sufficiency grader -> `[1]` / `[3->1]` / `[4->3->1]` with abstention fallback and live CodeCarbon evaluator energy accounting), and upgraded zero-overhead `Heuristic Cascade ([2->1] -> IRCoT)`.
+
+F) Future Work / Post-Submission Extensions
+1) [FUTURE] Integrate CRAG-Style Retrieval-Evaluation & Corrective Primitives into the Main Director Action Space:
+   - Promote the new CRAG retrieval sufficiency grader (`grade_retrieval_sufficiency`) and corrective evidence filtering/refinement into first-class atomic actions selectable by the RL Director (calibrated in `cost_table.json` and included in SFT/GRPO action masking & rollout transitions), letting the learned policy decide dynamically when spending SLM grading energy saves downstream LLM/retrieval Joules.

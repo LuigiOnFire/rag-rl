@@ -255,6 +255,7 @@ Main Question: "{question_text}"
     # [PHASE 1 UPDATE]: Return the tuple matching the engine.py unpack logic
     return answer, {"input_size": input_size, "output_size": output_size}
 
+
 def generate_query_for_keyword_search(state: GreenState, use_llm: bool = False) -> Tuple[str, Dict[str, int]]:
     """
     Look at the state and output a search string.
@@ -631,3 +632,64 @@ def generate_plan(state: GreenState, reasoning_mode: bool = False) -> Tuple[str,
 
     # [PHASE 1 UPDATE]: Return the tuple matching the engine.py unpack logic
     return answer, {"input_size": input_size, "output_size": output_size}
+
+
+def parse_crag_grade(raw_text: str) -> str:
+    """
+    Parse a CRAG retrieval sufficiency verdict into {'CORRECT', 'AMBIGUOUS', 'INCORRECT'}.
+    Checks INCORRECT before CORRECT so substring matching never misclassifies INCORRECT.
+    """
+    upper = str(raw_text or "").strip().upper()
+    if not upper:
+        return "AMBIGUOUS"
+    # Prefer the first token/line if cleanly formatted
+    first_token = re.sub(r"[^A-Z]", "", upper.split()[0]) if upper.split() else ""
+    if first_token in ("INCORRECT", "AMBIGUOUS", "CORRECT"):
+        return first_token
+    if re.search(r"\bINCORRECT\b", upper):
+        return "INCORRECT"
+    if re.search(r"\bAMBIGUOUS\b", upper):
+        return "AMBIGUOUS"
+    if re.search(r"\bCORRECT\b", upper):
+        return "CORRECT"
+    return "AMBIGUOUS"
+
+
+def grade_retrieval_sufficiency(
+    question: str,
+    documents: List[Dict[str, Any]],
+    max_docs: int = 5,
+    max_chars_per_doc: int = 600,
+) -> Tuple[str, str]:
+    """
+    CRAG-style lightweight SLM retrieval evaluator (Yan et al., 2024).
+    Classifies whether the currently retrieved passages are CORRECT (sufficient to answer
+    directly), AMBIGUOUS (partially relevant / missing detail), or INCORRECT (irrelevant /
+    missing required bridge entities).
+    """
+    if not documents:
+        return "INCORRECT", "NO_DOCUMENTS"
+
+    doc_blocks = []
+    for i, doc in enumerate(documents[:max_docs], start=1):
+        if isinstance(doc, dict):
+            title = str(doc.get("title", "")).strip()
+            content = str(doc.get("content", "")).strip()[:max_chars_per_doc]
+            doc_blocks.append(f"[{i}] {title}: {content}" if title else f"[{i}] {content}")
+        else:
+            doc_blocks.append(f"[{i}] {str(doc)[:max_chars_per_doc]}")
+
+    context_str = "\n".join(doc_blocks)
+    prompt = (
+        "You are a retrieval relevance evaluator for question answering.\n"
+        f"Question: {question}\n\n"
+        f"Retrieved Passages:\n{context_str}\n\n"
+        "Judge whether the retrieved passages contain enough factual evidence to directly answer the Question.\n"
+        "Respond with EXACTLY ONE WORD from:\n"
+        "- CORRECT (the passages clearly contain the answer)\n"
+        "- AMBIGUOUS (the passages are partially relevant but incomplete or uncertain)\n"
+        "- INCORRECT (the passages are irrelevant or missing key entities/facts)\n"
+        "Verdict:"
+    )
+    raw = slm_worker.generate(prompt).strip()
+    return parse_crag_grade(raw), raw

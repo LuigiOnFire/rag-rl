@@ -38,10 +38,18 @@ from src.data.loader import MixedStreamer
 from src.env.state import GreenState, create_initial_state, get_active_subquery
 from src.env.retriever import GlobalRetriever
 from src.env.engine import GreenEngine, corpus_type_for_dataset
-from src.env.cost_table import get_router_decision_joules
+from src.env.cost_table import get_offline_step_joules, get_router_decision_joules
 from src.agent import actions
 from src.agent.actions import build_action_mask, get_valid_action_mask
 from src.agent.prompts import format_state_for_prompt
+from src.agent.workers import grade_retrieval_sufficiency
+from src.baselines.adaptive_rag import (
+    ADAPTIVE_HEAD_FILENAME,
+    ADAPTIVE_TIERS,
+    create_adaptive_classifier_head,
+    load_adaptive_classifier_meta,
+    predict_adaptive_tier,
+)
 from src.oracle.judge import SoftJudge
 from src.rl.grpo_core import (
     ACTION_HEAD_FILENAME,
@@ -310,6 +318,140 @@ def rollout_fixed_policy(
     raise ValueError(f"Unknown fixed policy_type: {policy_type}")
 
 
+def rollout_adaptive_rag(
+    model,
+    classifier_head: torch.nn.Module,
+    tokenizer,
+    engine: GreenEngine,
+    initial_state: GreenState,
+    device: torch.device,
+    tier_map: Optional[Dict[int, str]] = None,
+) -> Tuple[List[int], GreenState, bool]:
+    """
+    Stack-matched Adaptive-RAG (Jeong et al., 2024):
+      1. Run query-only pre-execution complexity classifier under live CodeCarbon.
+      2. Dispatch to the predicted static tier (0=direct_llm, 1=fixed_2_1, 2=ircot).
+      3. Charge classifier energy to both router_joules and total_joules.
+    """
+    model.eval()
+    classifier_head.eval()
+    question = initial_state["question"]
+
+    if torch.cuda.is_available() and not engine.offline_energy:
+        torch.cuda.synchronize()
+    with engine.track_energy("ROUTER_DECISION") as router_metrics:
+        tier_id, tier_policy = predict_adaptive_tier(
+            model=model,
+            classifier_head=classifier_head,
+            tokenizer=tokenizer,
+            question=question,
+            device=device,
+            tier_map=tier_map or ADAPTIVE_TIERS,
+        )
+        if torch.cuda.is_available() and not engine.offline_energy:
+            torch.cuda.synchronize()
+
+    if engine.offline_energy:
+        router_j = get_router_decision_joules(new_docs=0, total_docs=0, step_i=0, kv_cached=True)
+    else:
+        router_j = float(router_metrics.get("cost", 0.0))
+
+    action_ids, final_state, format_valid = rollout_fixed_policy(
+        tier_policy, engine, initial_state
+    )
+    final_state["router_joules"] = float(final_state.get("router_joules", 0.0)) + router_j
+    final_state["total_joules"] = float(final_state.get("total_joules", 0.0)) + router_j
+    final_state["adaptive_tier"] = int(tier_id)
+    return action_ids, final_state, format_valid
+
+
+def rollout_crag_cascade(
+    engine: GreenEngine,
+    initial_state: GreenState,
+    abstention_fallback: bool = True,
+) -> Tuple[List[int], GreenState, bool]:
+    """
+    Stack-matched CRAG-style Confidence/Sufficiency-Gated Cascade (Yan et al., 2024):
+      1. Execute sparse lexical retrieval [2] RET_KEY.
+      2. Grade retrieved passages with lightweight SLM evaluator (charged under live CodeCarbon):
+         - CORRECT:   answer directly with [1] GEN_LLM (escalate to [4 -> 3 -> 1] only if abstains).
+         - AMBIGUOUS: corrective dense retrieval [3] -> [1] GEN_LLM.
+         - INCORRECT: full multi-hop reasoning + dense retrieval [4 -> 3 -> 1] (IRCoT).
+    Reuses Step-1 retrieved documents in-place without wasted re-retrieval.
+    """
+    state = copy.deepcopy(initial_state)
+    state["router_joules"] = 0.0
+    action_ids: List[int] = []
+    format_valid = False
+
+    def _exec(aid: int) -> bool:
+        nonlocal state, format_valid
+        action_ids.append(aid)
+        try:
+            state = engine.step(state, aid)
+            format_valid = True
+            return True
+        except Exception as exc:
+            logger.warning("CRAG cascade engine step %d failed: %s", aid, exc)
+            return False
+
+    # Step 1: Initial sparse lexical lookup
+    if not _exec(actions.ACTION_RET_KEY):
+        return action_ids, state, format_valid
+
+    # Step 2: Lightweight SLM retrieval sufficiency grading (instrumented end-to-end)
+    if torch.cuda.is_available() and not engine.offline_energy:
+        torch.cuda.synchronize()
+    with engine.track_energy("CRAG_EVALUATOR") as eval_metrics:
+        grade, _raw = grade_retrieval_sufficiency(
+            state["question"], state.get("documents", [])
+        )
+        if torch.cuda.is_available() and not engine.offline_energy:
+            torch.cuda.synchronize()
+
+    if engine.offline_energy:
+        eval_j = float(
+            get_offline_step_joules(
+                state.get("dataset", "hotpot"),
+                actions.ACTION_GEN_SLM,
+                num_docs=len(state.get("documents", [])),
+            )
+        )
+    else:
+        eval_j = float(eval_metrics.get("cost", 0.0))
+
+    state["router_joules"] = float(state.get("router_joules", 0.0)) + eval_j
+    state["total_joules"] = float(state.get("total_joules", 0.0)) + eval_j
+    state["crag_grade"] = grade
+
+    # Step 3: Corrective branching in-place
+    if grade == "CORRECT":
+        if not _exec(actions.ACTION_GEN_LLM):
+            return action_ids, state, format_valid
+        if abstention_fallback and is_abstention(str(state.get("answer") or "")):
+            state["status"] = "ACTIVE"
+            state["answer"] = None
+            for aid in (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+                if not _exec(aid):
+                    break
+                if state.get("status") in ("SOLVED", "FAILED"):
+                    break
+    elif grade == "AMBIGUOUS":
+        for aid in (actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+            if not _exec(aid):
+                break
+            if state.get("status") in ("SOLVED", "FAILED"):
+                break
+    else:  # INCORRECT
+        for aid in (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+            if not _exec(aid):
+                break
+            if state.get("status") in ("SOLVED", "FAILED"):
+                break
+
+    return action_ids, state, format_valid
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # AGGREGATION, STRATIFICATION & RESCUE METRICS
 # ──────────────────────────────────────────────────────────────────────────────
@@ -465,12 +607,16 @@ def evaluate_policy(
     use_action_mask: bool = False,
     use_kv_cache: bool = True,
     action_head: Optional[torch.nn.Module] = None,
+    adaptive_head: Optional[torch.nn.Module] = None,
+    adaptive_tier_map: Optional[Dict[int, str]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
         model.eval()
     if action_head is not None:
         action_head.eval()
+    if adaptive_head is not None:
+        adaptive_head.eval()
 
     per_query_records: List[Dict[str, Any]] = []
     t0 = time.time()
@@ -486,9 +632,23 @@ def evaluate_policy(
         )
 
         t_q0 = time.perf_counter()
-        if fixed_policy_type is not None:
+        if fixed_policy_type == "crag_cascade":
+            action_ids, final_state, format_valid = rollout_crag_cascade(
+                engine, init_state, abstention_fallback=True
+            )
+        elif fixed_policy_type is not None:
             action_ids, final_state, format_valid = rollout_fixed_policy(
                 fixed_policy_type, engine, init_state
+            )
+        elif adaptive_head is not None:
+            action_ids, final_state, format_valid = rollout_adaptive_rag(
+                model=model,
+                classifier_head=adaptive_head,
+                tokenizer=tokenizer,
+                engine=engine,
+                initial_state=init_state,
+                device=device,
+                tier_map=adaptive_tier_map,
             )
         else:
             action_ids, final_state, format_valid = rollout_greedy(
@@ -583,14 +743,17 @@ def evaluate_policy(
 def build_abstention_cascade_baseline(
     dataset: str,
     rec_2_1: List[Dict[str, Any]],
-    rec_dec: List[Dict[str, Any]],
+    rec_escalation: List[Dict[str, Any]],
+    escalation_name: str = "Dec",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
     Zero-overhead synthesis of a Heuristic Abstention Cascade:
-    Runs Fixed [2 -> 1]; if it abstains/returns unknown, escalates to Fixed Decompose.
+    Runs Fixed [2 -> 1]; if it abstains/returns unknown, escalates to `rec_escalation`
+    (e.g., Fixed Decompose or Fixed IRCoT).
     """
+    cascade_label = f"Heuristic Cascade ([2->1] -> {escalation_name})"
     cascade_records: List[Dict[str, Any]] = []
-    for r1, r2 in zip(rec_2_1, rec_dec):
+    for r1, r2 in zip(rec_2_1, rec_escalation):
         if is_abstention(r1["prediction"]):
             comb_actions = r1["action_ids"] + r2["action_ids"]
             comb_joules = r1["joules"] + r2["joules"]
@@ -598,7 +761,7 @@ def build_abstention_cascade_baseline(
             cascade_records.append({
                 "q_idx": r1["q_idx"],
                 "dataset": dataset,
-                "label": "Heuristic Cascade ([2->1] -> Dec)",
+                "label": cascade_label,
                 "question": r1["question"],
                 "ground_truth": r1["ground_truth"],
                 "prediction": r2["prediction"],
@@ -606,7 +769,7 @@ def build_abstention_cascade_baseline(
                 "path_str": f"{r1['path_str']} || {r2['path_str']}",
                 "num_steps": len(comb_actions),
                 "is_multi_hop": True,
-                "has_decompose": True,
+                "has_decompose": bool(r2.get("has_decompose", False)),
                 "is_timeout": r2["is_timeout"],
                 "is_correct": r2["is_correct"],
                 "em": r2["em"],
@@ -617,12 +780,12 @@ def build_abstention_cascade_baseline(
             })
         else:
             copy_r1 = copy.deepcopy(r1)
-            copy_r1["label"] = "Heuristic Cascade ([2->1] -> Dec)"
+            copy_r1["label"] = cascade_label
             cascade_records.append(copy_r1)
 
     summary = summarize_records(
         dataset=dataset,
-        label="Heuristic Cascade ([2->1] -> Dec)",
+        label=cascade_label,
         records=cascade_records,
         elapsed_sec=0.0,
         ref_2_1_records=rec_2_1,
@@ -778,6 +941,21 @@ def main():
         default=None,
         help="Optional override for initial Director base model ID (auto-detected per checkpoint from adapter_config.json)",
     )
+    parser.add_argument(
+        "--adaptive-rag-ckpt",
+        "--adaptive_rag_ckpt",
+        dest="adaptive_rag_ckpt",
+        type=str,
+        default=None,
+        help="Optional trained Adaptive-RAG complexity classifier directory (from scripts/05c_train_adaptive_rag.py)",
+    )
+    parser.add_argument(
+        "--eval-crag",
+        "--eval_crag",
+        dest="eval_crag",
+        action="store_true",
+        help="Evaluate live CRAG-style SLM retrieval-evaluator cascade ([2] -> SLM grader -> [1] / [3->1] / [4->3->1])",
+    )
     args = parser.parse_args()
 
     def _detect_checkpoint_base_model(path: str, fallback: str) -> str:
@@ -795,9 +973,9 @@ def main():
     target_datasets = args.datasets if args.datasets else [args.dataset]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Lazy-load Director backbone ONLY if SFT or GRPO checkpoints will actually be evaluated
+    # Lazy-load Director backbone ONLY if SFT, Adaptive-RAG, or GRPO checkpoints will actually be evaluated
     has_sft = os.path.isdir(SFT_MODEL_PATH)
-    need_router_model = (not args.skip_sft and has_sft) or bool(args.checkpoints)
+    need_router_model = (not args.skip_sft and has_sft) or bool(args.checkpoints) or bool(args.adaptive_rag_ckpt)
     tokenizer = None
     base_model = None
     model = None
@@ -973,10 +1151,19 @@ def main():
                 all_summaries.append(res_dec)
                 all_per_query[f"{ds}::Fixed Decompose (Full Multi-Hop)"] = rec_dec
 
-                # Zero-cost Heuristic Abstention Cascade baseline
-                res_casc, rec_casc = build_abstention_cascade_baseline(ds, rec_2_1, rec_dec)
+                # Zero-cost Heuristic Abstention Cascade baselines
+                res_casc, rec_casc = build_abstention_cascade_baseline(
+                    ds, rec_2_1, rec_dec, escalation_name="Dec"
+                )
                 all_summaries.append(res_casc)
-                all_per_query[f"{ds}::Heuristic Cascade ([2->1] -> Dec)"] = rec_casc
+                all_per_query[f"{ds}::{res_casc['label']}"] = rec_casc
+
+                if args.baselines == "all":
+                    res_casc_ircot, rec_casc_ircot = build_abstention_cascade_baseline(
+                        ds, rec_2_1, rec_ircot, escalation_name="IRCoT"
+                    )
+                    all_summaries.append(res_casc_ircot)
+                    all_per_query[f"{ds}::{res_casc_ircot['label']}"] = rec_casc_ircot
 
                 # Post-hoc Offline Optimal (Waterfall Oracle) across all static routes
                 res_orc, rec_orc = build_offline_oracle_baseline(
@@ -985,6 +1172,79 @@ def main():
                 all_summaries.append(res_orc)
                 all_per_query[f"{ds}::Offline Optimal (Waterfall Oracle)"] = rec_orc
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
+
+            # 1b. Live CRAG-Style SLM Sufficiency-Gated Cascade Baseline
+            if args.eval_crag:
+                crag_label = "CRAG Cascade (SLM Grader)"
+                logger.info("=== [%s] Evaluating %s ===", ds, crag_label)
+                res_crag, rec_crag = evaluate_policy(
+                    dataset=ds,
+                    label=crag_label,
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    fixed_policy_type="crag_cascade",
+                    ref_2_1_records=ref_2_1_records,
+                )
+                all_summaries.append(res_crag)
+                all_per_query[f"{ds}::{crag_label}"] = rec_crag
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
+
+            # 1c. Live Stack-Matched Adaptive-RAG Pre-Execution Classifier Baseline
+            if args.adaptive_rag_ckpt:
+                adapt_ckpt = args.adaptive_rag_ckpt
+                adapt_head_path = os.path.join(adapt_ckpt, ADAPTIVE_HEAD_FILENAME)
+                if not os.path.isdir(adapt_ckpt) or not os.path.isfile(adapt_head_path):
+                    logger.warning("Adaptive-RAG checkpoint or head not found, skipping: %s", adapt_ckpt)
+                else:
+                    adapt_meta = load_adaptive_classifier_meta(adapt_ckpt)
+                    adapt_base_id = (
+                        args.base_model
+                        or adapt_meta.get("base_model_name_or_path")
+                        or _detect_checkpoint_base_model(adapt_ckpt, BASE_MODEL_ID)
+                    )
+                    _ensure_base_model(
+                        adapt_base_id,
+                        tokenizer_hint=adapt_ckpt if os.path.isfile(os.path.join(adapt_ckpt, "tokenizer_config.json")) else None,
+                    )
+                    adapt_adapter = f"adaptive_rag_{ds}"
+                    if model is None:
+                        model = PeftModel.from_pretrained(
+                            base_model, adapt_ckpt, adapter_name=adapt_adapter, is_trainable=False
+                        )
+                    else:
+                        model.load_adapter(adapt_ckpt, adapter_name=adapt_adapter, is_trainable=False)
+
+                    adapt_head = create_adaptive_classifier_head(base_model.config.hidden_size, device)
+                    adapt_head.load_state_dict(
+                        torch.load(adapt_head_path, map_location=device, weights_only=True)
+                    )
+                    adapt_head.eval()
+                    raw_tmap = adapt_meta.get("tier_map") or {}
+                    tier_map = {int(k): str(v) for k, v in raw_tmap.items()} if raw_tmap else dict(ADAPTIVE_TIERS)
+
+                    adapt_label = f"Adaptive-RAG ({os.path.basename(adapt_ckpt.rstrip('/'))})"
+                    logger.info("=== [%s] Evaluating %s ===", ds, adapt_label)
+                    res_adapt, rec_adapt = evaluate_policy(
+                        dataset=ds,
+                        label=adapt_label,
+                        engine=engine,
+                        eval_samples=eval_samples,
+                        device=device,
+                        model=model,
+                        adapter_name=adapt_adapter,
+                        tokenizer=tokenizer,
+                        ref_2_1_records=ref_2_1_records,
+                        adaptive_head=adapt_head,
+                        adaptive_tier_map=tier_map,
+                    )
+                    all_summaries.append(res_adapt)
+                    all_per_query[f"{ds}::{adapt_label}"] = rec_adapt
+                    save_incremental_json(all_summaries, all_per_query, args.output_json)
+                    if len(model.peft_config) > 1:
+                        model.delete_adapter(adapt_adapter)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
             # 2. Evaluate SFT Baseline (Step 0)
             if not args.skip_sft and model is not None:
