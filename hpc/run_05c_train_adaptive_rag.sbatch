@@ -36,9 +36,9 @@ if [ $# -eq 0 ]; then
     set -- \
         --base_model Qwen/Qwen2.5-1.5B-Instruct \
         --datasets hotpot,squad,nq \
-        --num_train_per_dataset 200 \
+        --num_train_per_dataset 500 \
         --labels_jsonl data/meta/adaptive_rag_train_labels.jsonl \
-        --output_dir models/thrifty-rag-adaptive-rag-1.5b \
+        --output_dir models/thrifty-rag-adaptive-rag-1.5b-v2 \
         --epochs 4 \
         --seed 42
 fi

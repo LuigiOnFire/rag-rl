@@ -1506,6 +1506,91 @@ class TestPipelineScripts(unittest.TestCase):
         self.assertFalse(recs[0]["has_decompose"])
         self.assertAlmostEqual(recs[0]["joules"], 800.0, places=6)
 
+    def test_supervised_crag_evaluator_and_threshold_calibration(self):
+        import ast
+        import contextlib
+        import importlib.util
+        import types
+        from unittest import mock
+        import torch
+        from src.baselines import crag_evaluator
+
+        # 1. Threshold mapping into CORRECT / AMBIGUOUS / INCORRECT
+        self.assertEqual(crag_evaluator.score_to_crag_grade(0.80, 0.35, 0.65), "CORRECT")
+        self.assertEqual(crag_evaluator.score_to_crag_grade(0.50, 0.35, 0.65), "AMBIGUOUS")
+        self.assertEqual(crag_evaluator.score_to_crag_grade(0.20, 0.35, 0.65), "INCORRECT")
+
+        # 2. Leak-free dev-fold SMDP threshold calibration recovers clean separation
+        probs = [0.90, 0.85, 0.50, 0.45, 0.15, 0.10]
+        ok_21 = [True, True, False, False, False, False]
+        ok_231 = [True, True, True, True, False, False]
+        ok_ircot = [True, True, True, True, True, True]
+        tl, th, best_er = crag_evaluator.calibrate_crag_thresholds(
+            probs, ok_21, ok_231, ok_ircot, joule_lambda=2.5e-4
+        )
+        self.assertGreater(th, tl)
+        self.assertLessEqual(tl, 0.45)
+        self.assertGreater(tl, 0.15)
+        self.assertLessEqual(th, 0.85)
+        self.assertGreater(th, 0.50)
+        self.assertGreater(best_er, 0.80)
+
+        # 3. End-to-end rollout_supervised_crag_cascade tracks evaluator Joules & branches cleanly
+        spec = importlib.util.spec_from_file_location("eval06_scrag", REPO_ROOT / "scripts/06_eval_checkpoints.py")
+        eval06 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(eval06)
+
+        class _DummyEvalEngine:
+            offline_energy = False
+
+            def __init__(self, first_ans="Paris"):
+                self.first_ans = first_ans
+                self.calls = 0
+
+            @contextlib.contextmanager
+            def track_energy(self, task_name):
+                yield {"cost": 14.2}
+
+            def step(self, state, aid):
+                st = dict(state)
+                st["total_joules"] = float(st.get("total_joules", 0.0)) + 100.0
+                if aid == 2:
+                    st["documents"] = [{"title": "France", "content": "Paris is the capital of France."}]
+                elif aid == 1:
+                    self.calls += 1
+                    st["answer"] = self.first_ans if self.calls == 1 else "Recovered"
+                    st["status"] = "SOLVED"
+                return st
+
+        dummy_m = types.SimpleNamespace(eval=lambda: None)
+        dummy_h = types.SimpleNamespace(eval=lambda: None)
+        init_st = {"question": "Capital of France?", "answer": "Paris", "dataset": "squad", "total_joules": 0.0, "documents": []}
+
+        with mock.patch.object(eval06, "predict_crag_sufficiency", return_value=("CORRECT", 0.91)):
+            aids, fin, ok = eval06.rollout_supervised_crag_cascade(
+                dummy_m, dummy_h, None, _DummyEvalEngine("Paris"), init_st, torch.device("cpu")
+            )
+        self.assertTrue(ok)
+        self.assertEqual(aids, [2, 1])
+        self.assertAlmostEqual(fin["router_joules"], 14.2, places=6)
+        self.assertAlmostEqual(fin["total_joules"], 214.2, places=6)
+        self.assertAlmostEqual(fin["crag_prob"], 0.91, places=6)
+
+        with mock.patch.object(eval06, "predict_crag_sufficiency", return_value=("AMBIGUOUS", 0.50)):
+            aids, fin, ok = eval06.rollout_supervised_crag_cascade(
+                dummy_m, dummy_h, None, _DummyEvalEngine("Paris"), init_st, torch.device("cpu")
+            )
+        self.assertEqual(aids, [2, 3, 1])
+
+        with mock.patch.object(eval06, "predict_crag_sufficiency", return_value=("INCORRECT", 0.12)):
+            aids, fin, ok = eval06.rollout_supervised_crag_cascade(
+                dummy_m, dummy_h, None, _DummyEvalEngine("Paris"), init_st, torch.device("cpu")
+            )
+        self.assertEqual(aids, [2, 4, 3, 1])
+
+        ast.parse((REPO_ROOT / "scripts/05d_train_crag_evaluator.py").read_text(encoding="utf-8"))
+        ast.parse((REPO_ROOT / "scripts/05c_train_adaptive_rag.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

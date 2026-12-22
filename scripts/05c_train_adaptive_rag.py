@@ -207,6 +207,7 @@ def train_classifier(
     seed: int = 42,
     lora_r: int = 16,
     lora_alpha: int = 32,
+    use_class_weights: bool = False,
 ) -> Dict[str, Any]:
     random.seed(seed)
     np.random.seed(seed)
@@ -237,15 +238,19 @@ def train_classifier(
         base_model_id, len(train_data), len(val_data), dict(sorted(label_counts.items())),
     )
 
-    # Inverse-frequency class weights (capped for stability)
-    total_train = max(1, len(train_data))
-    class_weights = []
-    for c in range(len(ADAPTIVE_TIERS)):
-        cnt = label_counts.get(c, 0)
-        w = (total_train / (len(ADAPTIVE_TIERS) * cnt)) if cnt > 0 else 1.0
-        class_weights.append(min(4.0, max(0.25, w)))
-    weight_tensor = torch.tensor(class_weights, dtype=torch.float32, device=device)
-    logger.info("Class weights: %s", [round(w, 3) for w in class_weights])
+    # Class weights: unweighted by default (matches Jeong et al. 2024; avoids over-predicting Class 0)
+    if use_class_weights:
+        total_train = max(1, len(train_data))
+        class_weights = []
+        for c in range(len(ADAPTIVE_TIERS)):
+            cnt = label_counts.get(c, 0)
+            w = (total_train / (len(ADAPTIVE_TIERS) * cnt)) if cnt > 0 else 1.0
+            class_weights.append(min(4.0, max(0.25, w)))
+        weight_tensor = torch.tensor(class_weights, dtype=torch.float32, device=device)
+        logger.info("Using inverse-frequency class weights: %s", [round(w, 3) for w in class_weights])
+    else:
+        weight_tensor = None
+        logger.info("Using unweighted cross-entropy loss (Jeong et al. 2024 style).")
 
     tokenizer = AutoTokenizer.from_pretrained(base_model_id, use_fast=True)
     if tokenizer.pad_token is None:
@@ -301,7 +306,7 @@ def train_classifier(
             ).to(device)
 
             logits = forward_adaptive_logits(model, classifier_head, inputs)
-            loss = F.cross_entropy(logits, targets, weight=weight_tensor)
+            loss = F.cross_entropy(logits, targets, weight=weight_tensor) if weight_tensor is not None else F.cross_entropy(logits, targets)
             (loss / max(1, grad_accum)).backward()
             running_loss += float(loss.item())
             n_batches += 1
@@ -350,6 +355,7 @@ def train_classifier(
                 "val_accuracy": val_acc,
                 "val_macro_f1": val_f1,
                 "val_pred_counts": {str(k): int(v) for k, v in sorted(pred_dist.items())},
+                "use_class_weights": bool(use_class_weights),
             }
             save_adaptive_classifier(model, classifier_head, tokenizer, output_dir, best_meta)
             logger.info("Saved best Adaptive-RAG classifier checkpoint to %s (macro-F1=%.4f)", output_dir, val_f1)
@@ -361,11 +367,12 @@ def main():
     parser = argparse.ArgumentParser(description="Train Stack-Matched Adaptive-RAG Complexity Classifier")
     parser.add_argument("--base_model", type=str, default=os.getenv("DIRECTOR_MODEL", "Qwen/Qwen2.5-1.5B-Instruct"))
     parser.add_argument("--datasets", type=str, default="hotpot,squad,nq")
-    parser.add_argument("--num_train_per_dataset", type=int, default=200, help="Labeled train queries per dataset (default: 200 => 600 total)")
+    parser.add_argument("--num_train_per_dataset", type=int, default=500, help="Labeled train queries per dataset (default: 500 => 1500 total)")
     parser.add_argument("--labels_jsonl", type=str, default="data/meta/adaptive_rag_train_labels.jsonl")
     parser.add_argument("--unsolved_policy", choices=["prior", "drop"], default="prior")
     parser.add_argument("--prior_only", action="store_true", help="Skip worker rollouts and use dataset complexity priors only")
     parser.add_argument("--label_only", action="store_true", help="Only generate silver labels JSONL and exit")
+    parser.add_argument("--use_class_weights", action="store_true", default=False, help="Optional inverse-frequency class weights (default: False / unweighted CE)")
     parser.add_argument("--output_dir", type=str, default="models/thrifty-rag-adaptive-rag-1.5b")
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch_size", type=int, default=8)
@@ -398,6 +405,7 @@ def main():
         learning_rate=args.learning_rate,
         head_lr_mult=args.head_lr_mult,
         seed=args.seed,
+        use_class_weights=args.use_class_weights,
     )
     logger.info("Adaptive-RAG classifier training complete: %s", json.dumps(meta, indent=2))
 

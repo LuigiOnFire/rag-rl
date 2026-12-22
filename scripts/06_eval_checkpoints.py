@@ -50,6 +50,14 @@ from src.baselines.adaptive_rag import (
     load_adaptive_classifier_meta,
     predict_adaptive_tier,
 )
+from src.baselines.crag_evaluator import (
+    CRAG_HEAD_FILENAME,
+    DEFAULT_CRAG_T_HIGH,
+    DEFAULT_CRAG_T_LOW,
+    create_crag_evaluator_head,
+    load_crag_evaluator_meta,
+    predict_crag_sufficiency,
+)
 from src.oracle.judge import SoftJudge
 from src.rl.grpo_core import (
     ACTION_HEAD_FILENAME,
@@ -452,6 +460,107 @@ def rollout_crag_cascade(
     return action_ids, state, format_valid
 
 
+def rollout_supervised_crag_cascade(
+    model,
+    evaluator_head: torch.nn.Module,
+    tokenizer,
+    engine: GreenEngine,
+    initial_state: GreenState,
+    device: torch.device,
+    t_low: float = DEFAULT_CRAG_T_LOW,
+    t_high: float = DEFAULT_CRAG_T_HIGH,
+    abstention_fallback: bool = True,
+) -> Tuple[List[int], GreenState, bool]:
+    """
+    Supervised 1.5B Retrieval-Sufficiency Cascade (CRAG-style, Yan et al. 2024):
+      1. Execute sparse lexical retrieval [2] RET_KEY.
+      2. Run single-forward-pass calibrated 1.5B sufficiency classifier (~12-18 J) under live CodeCarbon:
+         - p >= t_high        (CORRECT):   [1] GEN_LLM (escalate to [4 -> 3 -> 1] only if abstains).
+         - t_low <= p < t_high (AMBIGUOUS): [3 -> 1] corrective dense retrieval + LLM synthesis.
+         - p < t_low          (INCORRECT): [4 -> 3 -> 1] full iterative multi-hop reasoning + dense retrieval.
+    """
+    model.eval()
+    evaluator_head.eval()
+    state = copy.deepcopy(initial_state)
+    state["router_joules"] = 0.0
+    action_ids: List[int] = []
+    format_valid = False
+
+    def _exec(aid: int) -> bool:
+        nonlocal state, format_valid
+        action_ids.append(aid)
+        try:
+            state = engine.step(state, aid)
+            format_valid = True
+            return True
+        except Exception as exc:
+            logger.warning("Supervised CRAG engine step %d failed: %s", aid, exc)
+            return False
+
+    if not _exec(actions.ACTION_RET_KEY):
+        return action_ids, state, format_valid
+
+    docs = state.get("documents", [])
+    if torch.cuda.is_available() and not engine.offline_energy:
+        torch.cuda.synchronize()
+    with engine.track_energy("CRAG_EVALUATOR") as eval_metrics:
+        grade, p_suff = predict_crag_sufficiency(
+            model=model,
+            evaluator_head=evaluator_head,
+            tokenizer=tokenizer,
+            question=state["question"],
+            documents=docs,
+            device=device,
+            t_low=t_low,
+            t_high=t_high,
+        )
+        if torch.cuda.is_available() and not engine.offline_energy:
+            torch.cuda.synchronize()
+
+    if engine.offline_energy:
+        eval_j = float(
+            get_router_decision_joules(
+                new_docs=len(docs),
+                total_docs=len(docs),
+                step_i=0,
+                kv_cached=False,
+            )
+        )
+    else:
+        eval_j = float(eval_metrics.get("cost", 0.0))
+
+    state["router_joules"] = float(state.get("router_joules", 0.0)) + eval_j
+    state["total_joules"] = float(state.get("total_joules", 0.0)) + eval_j
+    state["crag_grade"] = grade
+    state["crag_prob"] = float(p_suff)
+
+    if grade == "CORRECT":
+        if not _exec(actions.ACTION_GEN_LLM):
+            return action_ids, state, format_valid
+        if abstention_fallback and is_abstention(str(state.get("answer") or "")):
+            state["status"] = "ACTIVE"
+            state["answer"] = None
+            for aid in (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+                if not _exec(aid):
+                    break
+                if state.get("status") in ("SOLVED", "FAILED"):
+                    break
+    elif grade == "AMBIGUOUS":
+        for aid in (actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+            if not _exec(aid):
+                break
+            if state.get("status") in ("SOLVED", "FAILED"):
+                break
+    else:
+        for aid in (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+            if not _exec(aid):
+                break
+            if state.get("status") in ("SOLVED", "FAILED"):
+                break
+
+    return action_ids, state, format_valid
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # AGGREGATION, STRATIFICATION & RESCUE METRICS
 # ──────────────────────────────────────────────────────────────────────────────
@@ -609,6 +718,9 @@ def evaluate_policy(
     action_head: Optional[torch.nn.Module] = None,
     adaptive_head: Optional[torch.nn.Module] = None,
     adaptive_tier_map: Optional[Dict[int, str]] = None,
+    crag_head: Optional[torch.nn.Module] = None,
+    crag_t_low: float = DEFAULT_CRAG_T_LOW,
+    crag_t_high: float = DEFAULT_CRAG_T_HIGH,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
@@ -617,6 +729,8 @@ def evaluate_policy(
         action_head.eval()
     if adaptive_head is not None:
         adaptive_head.eval()
+    if crag_head is not None:
+        crag_head.eval()
 
     per_query_records: List[Dict[str, Any]] = []
     t0 = time.time()
@@ -649,6 +763,18 @@ def evaluate_policy(
                 initial_state=init_state,
                 device=device,
                 tier_map=adaptive_tier_map,
+            )
+        elif crag_head is not None:
+            action_ids, final_state, format_valid = rollout_supervised_crag_cascade(
+                model=model,
+                evaluator_head=crag_head,
+                tokenizer=tokenizer,
+                engine=engine,
+                initial_state=init_state,
+                device=device,
+                t_low=crag_t_low,
+                t_high=crag_t_high,
+                abstention_fallback=True,
             )
         else:
             action_ids, final_state, format_valid = rollout_greedy(
@@ -954,8 +1080,18 @@ def main():
         "--eval_crag",
         dest="eval_crag",
         action="store_true",
-        help="Evaluate live CRAG-style SLM retrieval-evaluator cascade ([2] -> SLM grader -> [1] / [3->1] / [4->3->1])",
+        help="Evaluate live zero-shot SLM retrieval-sufficiency cascade (CRAG-style: [2] -> SLM grader -> [1] / [3->1] / [4->3->1])",
     )
+    parser.add_argument(
+        "--crag-evaluator-ckpt",
+        "--crag_evaluator_ckpt",
+        dest="crag_evaluator_ckpt",
+        type=str,
+        default=None,
+        help="Optional trained supervised 1.5B CRAG-style retrieval-sufficiency evaluator directory (from scripts/05d_train_crag_evaluator.py)",
+    )
+    parser.add_argument("--crag-t-low", "--crag_t_low", dest="crag_t_low", type=float, default=None, help="Optional override for supervised CRAG lower threshold")
+    parser.add_argument("--crag-t-high", "--crag_t_high", dest="crag_t_high", type=float, default=None, help="Optional override for supervised CRAG upper threshold")
     args = parser.parse_args()
 
     def _detect_checkpoint_base_model(path: str, fallback: str) -> str:
@@ -973,9 +1109,14 @@ def main():
     target_datasets = args.datasets if args.datasets else [args.dataset]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Lazy-load Director backbone ONLY if SFT, Adaptive-RAG, or GRPO checkpoints will actually be evaluated
+    # Lazy-load Director backbone ONLY if SFT, Adaptive-RAG, Supervised CRAG, or GRPO checkpoints will actually be evaluated
     has_sft = os.path.isdir(SFT_MODEL_PATH)
-    need_router_model = (not args.skip_sft and has_sft) or bool(args.checkpoints) or bool(args.adaptive_rag_ckpt)
+    need_router_model = (
+        (not args.skip_sft and has_sft)
+        or bool(args.checkpoints)
+        or bool(args.adaptive_rag_ckpt)
+        or bool(args.crag_evaluator_ckpt)
+    )
     tokenizer = None
     base_model = None
     model = None
@@ -1173,9 +1314,9 @@ def main():
                 all_per_query[f"{ds}::Offline Optimal (Waterfall Oracle)"] = rec_orc
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
 
-            # 1b. Live CRAG-Style SLM Sufficiency-Gated Cascade Baseline
+            # 1b. Live Zero-Shot SLM Sufficiency-Gated Cascade Baseline (CRAG-style)
             if args.eval_crag:
-                crag_label = "CRAG Cascade (SLM Grader)"
+                crag_label = "Zero-Shot SLM Cascade (CRAG-Style)"
                 logger.info("=== [%s] Evaluating %s ===", ds, crag_label)
                 res_crag, rec_crag = evaluate_policy(
                     dataset=ds,
@@ -1190,7 +1331,64 @@ def main():
                 all_per_query[f"{ds}::{crag_label}"] = rec_crag
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
 
-            # 1c. Live Stack-Matched Adaptive-RAG Pre-Execution Classifier Baseline
+            # 1b-ii. Live Supervised 1.5B Retrieval-Sufficiency Cascade Baseline (CRAG-style)
+            if args.crag_evaluator_ckpt:
+                crag_ckpt = args.crag_evaluator_ckpt
+                crag_head_path = os.path.join(crag_ckpt, CRAG_HEAD_FILENAME)
+                if not os.path.isdir(crag_ckpt) or not os.path.isfile(crag_head_path):
+                    logger.warning("Supervised CRAG evaluator checkpoint or head not found, skipping: %s", crag_ckpt)
+                else:
+                    crag_meta = load_crag_evaluator_meta(crag_ckpt)
+                    crag_base_id = (
+                        args.base_model
+                        or crag_meta.get("base_model_name_or_path")
+                        or _detect_checkpoint_base_model(crag_ckpt, BASE_MODEL_ID)
+                    )
+                    _ensure_base_model(
+                        crag_base_id,
+                        tokenizer_hint=crag_ckpt if os.path.isfile(os.path.join(crag_ckpt, "tokenizer_config.json")) else None,
+                    )
+                    crag_adapter = f"crag_eval_{ds}"
+                    if model is None:
+                        model = PeftModel.from_pretrained(
+                            base_model, crag_ckpt, adapter_name=crag_adapter, is_trainable=False
+                        )
+                    else:
+                        model.load_adapter(crag_ckpt, adapter_name=crag_adapter, is_trainable=False)
+
+                    crag_head = create_crag_evaluator_head(base_model.config.hidden_size, device)
+                    crag_head.load_state_dict(
+                        torch.load(crag_head_path, map_location=device, weights_only=True)
+                    )
+                    crag_head.eval()
+                    t_low = args.crag_t_low if args.crag_t_low is not None else float(crag_meta.get("t_low", DEFAULT_CRAG_T_LOW))
+                    t_high = args.crag_t_high if args.crag_t_high is not None else float(crag_meta.get("t_high", DEFAULT_CRAG_T_HIGH))
+
+                    sup_crag_label = f"Supervised 1.5B Cascade (CRAG-Style, {t_low:.2f}/{t_high:.2f})"
+                    logger.info("=== [%s] Evaluating %s ===", ds, sup_crag_label)
+                    res_scrag, rec_scrag = evaluate_policy(
+                        dataset=ds,
+                        label=sup_crag_label,
+                        engine=engine,
+                        eval_samples=eval_samples,
+                        device=device,
+                        model=model,
+                        adapter_name=crag_adapter,
+                        tokenizer=tokenizer,
+                        ref_2_1_records=ref_2_1_records,
+                        crag_head=crag_head,
+                        crag_t_low=t_low,
+                        crag_t_high=t_high,
+                    )
+                    all_summaries.append(res_scrag)
+                    all_per_query[f"{ds}::{sup_crag_label}"] = rec_scrag
+                    save_incremental_json(all_summaries, all_per_query, args.output_json)
+                    if len(model.peft_config) > 1:
+                        model.delete_adapter(crag_adapter)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            # 1c. Live Stack-Matched Pre-Execution Complexity Router Baseline (Adaptive-RAG-style)
             if args.adaptive_rag_ckpt:
                 adapt_ckpt = args.adaptive_rag_ckpt
                 adapt_head_path = os.path.join(adapt_ckpt, ADAPTIVE_HEAD_FILENAME)
@@ -1223,7 +1421,7 @@ def main():
                     raw_tmap = adapt_meta.get("tier_map") or {}
                     tier_map = {int(k): str(v) for k, v in raw_tmap.items()} if raw_tmap else dict(ADAPTIVE_TIERS)
 
-                    adapt_label = f"Adaptive-RAG ({os.path.basename(adapt_ckpt.rstrip('/'))})"
+                    adapt_label = f"Pre-Exec Router ({os.path.basename(adapt_ckpt.rstrip('/'))})"
                     logger.info("=== [%s] Evaluating %s ===", ds, adapt_label)
                     res_adapt, rec_adapt = evaluate_policy(
                         dataset=ds,

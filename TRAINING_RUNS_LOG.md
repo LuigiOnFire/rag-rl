@@ -947,6 +947,32 @@ All 3 backbones trained with identical DAPO-style hyperparameters: `--joule_lamb
 2. **SFT vs. GRPO-Zero Mechanistic Split:** SFT warm-start (`74224`) enables **query-adaptive multi-tool routing** (`[2->1]`, `[3->1]`, `[2->4->3->1]`, `78.7%` MH, `72%` early-exit precision on HotpotQA) by seeding `[4] RSN_SLM` bridge reasoning; SFT-free RL (`74847`) bypasses `[4] RSN_SLM` (`2.4%` tail actions) and converges onto a lean 3-step hybrid retrieval chain (`[3->2->1]`).
 3. **Sharp `1.5B + UCB + PBRS` Phase Transition:** `λ=6.0e-4` (`74845`) crossed past the adaptive cliff (`0%` MH, `284.4 J`, `36.17%`), `λ=3.0e-3` (`74846`) pruned 18 HotpotQA queries to `[1]` without reaching `[2->0]` (`35.00% @ 277.2 J`), and `λ=1.0e-4` (`74844`) achieved the highest NQ accuracy (`42.5%`) but over-escalated SQuAD (`95%` MH, `835 J`). A single fill-in run at `λ=4.0e-4` is queued to capture the `~450–500 J` adaptive knee on `1.5B + UCB + PBRS`.
 
+---
+
+## Phase 18 (v18): Stack-Matched Adaptive/Proxy Baselines & `1.5B` Mid-Knee Fill-In (Commit `dd29a9e` | Jobs `75745`–`75748`)
+
+### Jobs Completed (All `COMPLETED 0:0`, `0.0%` Timeouts)
+* **`75745` (`v18_step_proxy`, `27:16:24`):** Bit-for-bit matched to `74224` (`1.5B` SFT + DAPO + UCB + PBRS, `λ=2.5e-4`, `seed=42`) with `--step-cost-proxy 150.0` replacing physical Joules with a flat per-step hop penalty (`1.8×` slower training due to `RSN_LLM` spam).
+* **`75746` (`v18_adaptive_rag`, `00:39:00`):** Pre-Execution Complexity Router (Adaptive-RAG-style, `1.5B` LoRA + 3-class head, `511` train / `89` val silver labels across `hotpot,squad,nq`, `59.6%` val acc, `0.533` macro-F1).
+* **`75747` (`v17_1.5b_up_4e4`, `13:43:34`):** `1.5B` SFT + UCB + PBRS mid-knee fill-in at `λ = 4.0e-4`.
+* **`75748` (`06_eval_v18_base`, `02:26:19`):** Live single-GPU CodeCarbon `N=600` (`200 × 3`, `seed=42`) evaluation → `results/eval_thrifty_rag_v18_baselines.json`:
+
+| Policy (`N=600`, `seed=42`) | Macro Acc | EM | F1 | Total J | Router J | Steps | MH% | HP / SQ / NQ | Exact `E[R(1e-4)]` | Exact `E[R(2.5e-4)]` | Exact `E[R(4e-4)]` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Heuristic Cascade (`[2->1] -> IRCoT`, synth.) | 35.67% | 32.67% | 42.47% | 283.9 J | 0.0 J | 2.03 | 0.7% | 48.0 / 32.0 / 27.0 | `0.2835` | `0.2707` | `0.2584` |
+| Pre-Exec Complexity Router (`1.5B`, `75746`) | 35.33% | 32.83% | 41.93% | 310.1 J | 16.5 J | 2.14 | 15.8% | 46.5 / 33.5 / 26.0 | `0.2780` | `0.2629` | `0.2486` |
+| Zero-Shot SLM Cascade (CRAG-Style) | 40.67% | 37.00% | 47.81% | 716.6 J | 51.9 J | 3.74 | 94.2% | 51.5 / 33.0 / 37.5 | `0.3209` | `0.2847` | `0.2521` |
+| Step-Count Proxy RL (`150/step`, `75745`) | 42.00% | 38.50% | **49.41%** | **1,836.9 J** | 89.1 J | 5.06 | 73.7% | **53.0** / 33.5 / 39.5 | `0.3000` | `0.2376` | `0.1941` |
+| `v17` `1.5B` SFT + U+P `λ=4.0e-4` (`75747`) | 36.83% | 33.83% | 44.32% | 375.7 J | 35.8 J | 2.42 | 21.0% | 48.0 / 31.0 / 31.5 | `0.2935` | `0.2768` | `0.2610` |
+| **`v17` `1.5B` SFT + U+P `λ=2.5e-4` (`74224`) ★** | **42.33%** | 38.33% | 49.17% | **665.3 J** | 71.8 J | 3.57 | 78.7% | 52.5 / 33.0 / **41.5** | **`0.3399`** | **`0.3045`** | `0.2727` |
+| **`v17` `1.5B` Zero + U+P `λ=2.5e-4` (`74847`) ★** | 41.67% | **39.00%** | 49.32% | **589.5 J** | 54.9 J | 3.12 | 100.0% | 50.5 / **35.5** / 39.0 | `0.3350` | `0.3025` | `0.2728` |
+
+#### Key Scientific Findings (`75748`) & Baseline Audit
+1. **Direct Proof of Hardware-Energy Grounding (`74224` vs. `75745`):** Replacing physical Joules with a scale-matched hop-count proxy (`150/step`) causes energy to explode **`2.76×` (`1,836.9 J` vs. `665.3 J`, `-1,171.6 J`, paired bootstrap `p < 0.0001`)** at *lower* macro accuracy (`42.00%` vs. `42.33%`, `ΔE[R] = +0.0669`, `p < 0.0001`). Because a hop proxy prices `[5] RSN_LLM` (`~1,100 J`) identically to `[4] RSN_SLM` (`~90 J`), the proxy router invoked `[5]` on `14.0%` of all actions (`89/200` SQuAD and `73/200` NQ queries on `[2->4->3->5->3->1]`).
+2. **Pre-Execution Complexity Router (`75746`) & Zero-Shot SLM Cascade Audit:** `74224` beats `75746` by `+7.00 pp` (`McNemar z=+3.97`, `ΔE[R]=+0.0417`, `p=0.005`) and strictly dominates the Zero-Shot SLM Cascade (`+1.67 pp`, `-51.3 J`, `p < 0.0001`, `ΔE[R]=+0.0198`, `p=0.024`). Baseline audit also flagged two steelmanning opportunities before the untouched `N=1,500` held-out test run: (a) retrain the Pre-Execution Router on `1,500` train queries (`500/dataset`) with unweighted CE (removing inverse-frequency Class-0 over-routing), and (b) add a **Supervised `1.5B` CRAG-Style Retrieval-Sufficiency Evaluator** (`05d_train_crag_evaluator.py`, single-forward-pass `~12–18 J` with dev-calibrated `(t_low, t_high)` thresholds) alongside the zero-shot SLM grader.
+3. **Smooth 5-Point `1.5B + UCB + PBRS` Sweep:** `75747` (`λ=4.0e-4`: `36.83% @ 375.7 J`, `21.0%` MH) bridges `6e-4` (`284 J`) and `2.5e-4` (`665 J`) cleanly and strictly Pareto-dominates `Fixed [3->1]` (`36.00% @ 392.3 J`).
+
+
 
 
 
