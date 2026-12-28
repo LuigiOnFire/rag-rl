@@ -86,6 +86,11 @@ def main():
     parser.add_argument("--ucb_window", type=int, default=256, help="Sliding-window rollout count for ToolSignatureUCB (default: 256)")
     parser.add_argument("--ucb_anneal_steps", type=int, default=1500, help="Linear anneal horizon (steps) for UCB bonus to reach 0.0 (default: 1500)")
     parser.add_argument("--pbrs_coef", type=float, default=0.0, help="Ng et al. (1999) SMDP potential-based evidence-gain shaping weight beta (default: 0.0)")
+    parser.add_argument("--pbrs_anneal_steps", type=int, default=0, help="Linear anneal horizon (steps) for PBRS weight to reach 0.0 (default: 0=constant)")
+    parser.add_argument("--decoupled-advantage", "--decoupled_advantage", dest="decoupled_advantage", action="store_true", help="Use GDPO-style decoupled accuracy (Dr. GRPO) + floored-std efficiency advantage over solved peers")
+    parser.add_argument("--eff-adv-weight", "--eff_adv_weight", dest="eff_adv_weight", type=float, default=0.30, help="Weight on decoupled efficiency advantage term (default: 0.30)")
+    parser.add_argument("--eff-std-floor", "--eff_std_floor", dest="eff_std_floor", type=float, default=0.05, help="Floor on solved-peer efficiency std to prevent noise blowup (default: 0.05)")
+    parser.add_argument("--head-no-bias", "--head_no_bias", dest="head_no_bias", action="store_true", help="Disable bias term on 9-action linear head so logits strictly condition on hidden state")
     parser.add_argument("--clip_eps", type=float, default=0.2, help="Lower PPO clipping epsilon (default: 0.2)")
     parser.add_argument("--clip_eps_high", type=float, default=0.28, help="Upper DAPO Clip-Higher epsilon (default: 0.28)")
     parser.add_argument("--temperature", type=float, default=1.0, help="Rollout sampling temperature (default: 1.0 for on-policy GRPO-Zero)")
@@ -218,7 +223,9 @@ def main():
     )
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    action_head = create_zero_action_head(base_model.config.hidden_size, device)
+    action_head = create_zero_action_head(
+        base_model.config.hidden_size, device, bias=not args.head_no_bias
+    )
     if args.resume_from:
         active_adapter_path = args.resume_from
         if os.path.isdir(os.path.join(active_adapter_path, "active_rl")):

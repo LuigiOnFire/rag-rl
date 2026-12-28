@@ -1588,8 +1588,86 @@ class TestPipelineScripts(unittest.TestCase):
             )
         self.assertEqual(aids, [2, 4, 3, 1])
 
+        # Verify static Fixed [3 -> 2 -> 1] (GRPO-Zero discovered workflow) rollout
+        aids_321, fin_321, ok_321 = eval06.rollout_fixed_policy("fixed_3_2_1", _DummyEvalEngine("Paris"), init_st)
+        self.assertTrue(ok_321)
+        self.assertEqual(aids_321, [3, 2, 1])
+        self.assertAlmostEqual(fin_321["total_joules"], 300.0, places=6)
+
         ast.parse((REPO_ROOT / "scripts/05d_train_crag_evaluator.py").read_text(encoding="utf-8"))
         ast.parse((REPO_ROOT / "scripts/05c_train_adaptive_rag.py").read_text(encoding="utf-8"))
+
+    def test_grpo_zero_v2_decoupled_advantage_and_pbrs_annealing(self):
+        import ast
+        import math
+        from src.rl import grpo_core
+
+        # 1. PBRS linear annealing: constant when anneal_steps=0, linear decay to 0.0 at anneal_steps
+        self.assertAlmostEqual(grpo_core.effective_pbrs_coef(1000, 0.08, 0), 0.08, places=9)
+        self.assertAlmostEqual(grpo_core.effective_pbrs_coef(0, 0.08, 1500), 0.08, places=9)
+        self.assertAlmostEqual(grpo_core.effective_pbrs_coef(750, 0.08, 1500), 0.04, places=9)
+        self.assertAlmostEqual(grpo_core.effective_pbrs_coef(1500, 0.08, 1500), 0.0, places=9)
+        self.assertAlmostEqual(grpo_core.effective_pbrs_coef(2500, 0.08, 1500), 0.0, places=9)
+
+        lam = 6.0e-4
+        # 2. All-passed easy query: [2->1] (250 J) vs [2->3->1] (550 J)
+        t_cheap = [{"step_joules": 50.0, "evidence_phi": 0.0}, {"step_joules": 200.0, "evidence_phi": 1.0}]
+        t_heavy = [
+            {"step_joules": 50.0, "evidence_phi": 0.0},
+            {"step_joules": 160.0, "evidence_phi": 0.0},
+            {"step_joules": 340.0, "evidence_phi": 1.0},
+        ]
+        r_cheap = math.exp(-lam * 250.0)
+        r_heavy = math.exp(-lam * 550.0)
+
+        adv_scalar, ok_s = grpo_core.compute_step_advantages(
+            [t_cheap, t_heavy], [r_cheap, r_heavy], [True, True],
+            lam, no_force_trajectory=True, decoupled_advantage=False,
+        )
+        adv_dec, ok_d = grpo_core.compute_step_advantages(
+            [t_cheap, t_heavy], [r_cheap, r_heavy], [True, True],
+            lam, no_force_trajectory=True, decoupled_advantage=True,
+            eff_adv_weight=0.30, eff_std_floor=0.05,
+        )
+        self.assertTrue(ok_s and ok_d)
+        # Decoupled GDPO lifts early-exit signal cleanly over raw scalar Dr. GRPO
+        self.assertGreater(adv_dec[0][0], adv_scalar[0][0] * 2.5)
+        self.assertLess(adv_dec[1][0], adv_scalar[1][0] * 2.5)
+        # At depth t=1, absorbed cheap rollout (1.0) vs heavy remaining cost strongly penalizes heavy step 1
+        self.assertGreater(adv_dec[0][1], 0.0)
+        self.assertLess(adv_dec[1][1], 0.0)
+
+        # 3. Noise floor protection: tiny 10 J spread does NOT blow up to +/-eff_adv_weight
+        t_n1 = [{"step_joules": 250.0, "evidence_phi": 0.0}]
+        t_n2 = [{"step_joules": 260.0, "evidence_phi": 0.0}]
+        adv_noise, _ = grpo_core.compute_step_advantages(
+            [t_n1, t_n2], [math.exp(-lam * 250.0), math.exp(-lam * 260.0)], [True, True],
+            lam, no_force_trajectory=True, decoupled_advantage=True,
+            eff_adv_weight=0.30, eff_std_floor=0.05,
+        )
+        self.assertLess(abs(adv_noise[0][0]), 0.05)
+
+        # 4. Mixed pass/fail: exploratory fail keeps pure Dr. GRPO accuracy penalty (no 1/std explosion, 0 eff term)
+        adv_mix, ok_m = grpo_core.compute_step_advantages(
+            [t_cheap, t_cheap, t_cheap, t_heavy],
+            [r_cheap, r_cheap, r_cheap, -0.10],
+            [True, True, True, False],
+            lam, no_force_trajectory=True, decoupled_advantage=True,
+            eff_adv_weight=0.30, eff_std_floor=0.05,
+        )
+        self.assertFalse(ok_m)
+        # Expected Dr. GRPO accuracy adv for single miss among 3 passes: -0.10 - (3*1.0 - 0.10)/4 = -0.825
+        self.assertAlmostEqual(adv_mix[3][0], -0.825, places=6)
+
+        # 5. Syntax verification of updated training and eval scripts
+        for script_rel in (
+            "src/rl/grpo_core.py",
+            "scripts/05_train_grpo.py",
+            "scripts/05b_train_grpo_zero.py",
+            "scripts/06_eval_checkpoints.py",
+        ):
+            ast.parse((REPO_ROOT / script_rel).read_text(encoding="utf-8"))
+
 
 
 if __name__ == "__main__":

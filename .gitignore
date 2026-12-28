@@ -40,3 +40,9 @@ logs/
 
 # Swapfiles
 *.swp
+
+# Paper drafts & review feedback (keep in Overleaf / separate private repo)
+paper_draft/
+paper_feedback/
+thrifty_rag_outline_*.md
+*.zip

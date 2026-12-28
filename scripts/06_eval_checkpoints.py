@@ -277,6 +277,7 @@ def rollout_fixed_policy(
         "fixed_2_0":  [actions.ACTION_RET_KEY, actions.ACTION_GEN_SLM],
         "fixed_2_1":  [actions.ACTION_RET_KEY, actions.ACTION_GEN_LLM],
         "fixed_3_1":  [actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM],
+        "fixed_3_2_1": [actions.ACTION_RET_VEC, actions.ACTION_RET_KEY, actions.ACTION_GEN_LLM],
         "ircot":      [actions.ACTION_RET_KEY, actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM],
     }
 
@@ -1076,6 +1077,13 @@ def main():
         help="Optional trained Adaptive-RAG complexity classifier directory (from scripts/05c_train_adaptive_rag.py)",
     )
     parser.add_argument(
+        "--eval-fixed-321",
+        "--eval_fixed_321",
+        dest="eval_fixed_321",
+        action="store_true",
+        help="Evaluate zero-router-cost static Fixed [3 -> 2 -> 1] (Dense -> Sparse -> LLM, discovered by GRPO-Zero)",
+    )
+    parser.add_argument(
         "--eval-crag",
         "--eval_crag",
         dest="eval_crag",
@@ -1314,6 +1322,23 @@ def main():
                 all_per_query[f"{ds}::Offline Optimal (Waterfall Oracle)"] = rec_orc
                 save_incremental_json(all_summaries, all_per_query, args.output_json)
 
+            # 1a. Optional zero-router-cost Fixed [3 -> 2 -> 1] diagnostic (discovered by GRPO-Zero)
+            if args.eval_fixed_321:
+                f321_label = "Fixed [3 -> 2 -> 1] (GRPO-Zero Discovered)"
+                logger.info("=== [%s] Evaluating %s ===", ds, f321_label)
+                res_321, rec_321 = evaluate_policy(
+                    dataset=ds,
+                    label=f321_label,
+                    engine=engine,
+                    eval_samples=eval_samples,
+                    device=device,
+                    fixed_policy_type="fixed_3_2_1",
+                    ref_2_1_records=ref_2_1_records,
+                )
+                all_summaries.append(res_321)
+                all_per_query[f"{ds}::{f321_label}"] = rec_321
+                save_incremental_json(all_summaries, all_per_query, args.output_json)
+
             # 1b. Live Zero-Shot SLM Sufficiency-Gated Cascade Baseline (CRAG-style)
             if args.eval_crag:
                 crag_label = "Zero-Shot SLM Cascade (CRAG-Style)"
@@ -1494,14 +1519,21 @@ def main():
                     os.path.join(load_path, ACTION_HEAD_FILENAME),
                 ):
                     if os.path.isfile(head_candidate):
+                        head_sd = torch.load(head_candidate, map_location=device, weights_only=True)
                         ckpt_action_head = torch.nn.Linear(
-                            base_model.config.hidden_size, 9, bias=True, device=device, dtype=torch.float32
+                            base_model.config.hidden_size,
+                            9,
+                            bias=("bias" in head_sd),
+                            device=device,
+                            dtype=torch.float32,
                         )
-                        ckpt_action_head.load_state_dict(
-                            torch.load(head_candidate, map_location=device, weights_only=True)
-                        )
+                        ckpt_action_head.load_state_dict(head_sd)
                         ckpt_action_head.eval()
-                        logger.info("Loaded 9-action linear head from %s", head_candidate)
+                        logger.info(
+                            "Loaded 9-action linear head (bias=%s) from %s",
+                            "bias" in head_sd,
+                            head_candidate,
+                        )
                         break
 
                 res, rec = evaluate_policy(

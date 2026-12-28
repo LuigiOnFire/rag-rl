@@ -79,11 +79,16 @@ def get_action_token_tensor(tokenizer, device) -> torch.Tensor:
     return _ACTION_TOKEN_TENSOR
 
 
-def create_zero_action_head(hidden_size: int, device: torch.device) -> torch.nn.Linear:
+def create_zero_action_head(
+    hidden_size: int,
+    device: torch.device,
+    bias: bool = True,
+) -> torch.nn.Linear:
     """Zero-initialized 9-action linear head so GRPO-Zero starts at exact uniform random selection."""
-    head = torch.nn.Linear(hidden_size, 9, bias=True, device=device, dtype=torch.float32)
+    head = torch.nn.Linear(hidden_size, 9, bias=bias, device=device, dtype=torch.float32)
     torch.nn.init.zeros_(head.weight)
-    torch.nn.init.zeros_(head.bias)
+    if head.bias is not None:
+        torch.nn.init.zeros_(head.bias)
     return head
 
 
@@ -460,6 +465,35 @@ def compute_causal_returns(
     return returns
 
 
+def effective_pbrs_coef(step: int, pbrs_coef: float, anneal_steps: int = 0) -> float:
+    """Linearly anneals PBRS weight beta to 0.0 over `anneal_steps` (0 = constant)."""
+    base = max(0.0, float(pbrs_coef))
+    if base <= 0.0:
+        return 0.0
+    if anneal_steps <= 0:
+        return base
+    frac = max(0.0, 1.0 - float(step) / float(anneal_steps))
+    return base * frac
+
+
+def _compute_rem_discounts(
+    traj: List[Dict[str, Any]],
+    joule_lambda: float,
+    step_cost_proxy: Optional[float] = None,
+) -> List[float]:
+    n_steps = len(traj)
+    if n_steps == 0:
+        return []
+    proxy_val = float(step_cost_proxy) if step_cost_proxy is not None else 0.0
+    rem_discounts = [1.0] * n_steps
+    remaining_cost = 0.0
+    for t in range(n_steps - 1, -1, -1):
+        step_c = proxy_val if proxy_val > 0.0 else max(0.0, float(traj[t].get("step_joules", 0.0)))
+        remaining_cost += step_c
+        rem_discounts[t] = math.exp(-joule_lambda * remaining_cost)
+    return rem_discounts
+
+
 def compute_step_advantages(
     trajectories: List[List[Dict[str, Any]]],
     rewards: List[float],
@@ -471,11 +505,21 @@ def compute_step_advantages(
     pbrs_coef: float = 0.0,
     final_evidence_phis: Optional[List[float]] = None,
     step_cost_proxy: Optional[float] = None,
+    decoupled_advantage: bool = False,
+    eff_adv_weight: float = 0.30,
+    eff_std_floor: float = 0.05,
 ) -> Tuple[Optional[List[List[float]]], bool]:
     """
     Computes depth-aligned Dr. GRPO advantages A_{i,t} = G_{i,t} - mean(G_{.,t}).
     At depth t, the comparison cohort includes rollouts still active at step t
     plus rollouts already absorbed into a solved terminal state (G^abs = exp(0) = 1.0).
+
+    When `decoupled_advantage=True` (GDPO / MO-GRPO style), accuracy and energy
+    efficiency are separated before advantage computation:
+      A_{i,t} = A^{acc}_{i,t} (unnormalized Dr. GRPO)
+                + eff_adv_weight * I[correct_i] * (e_it - mu_E) / max(std_E, eff_std_floor)
+    preventing high-variance binary accuracy from drowning out energy-saving gradients
+    on all-passed easy queries while never inflating penalties on exploratory misses.
     """
     n_trajs = len(trajectories)
     ucb_list = list(ucb_bonuses) if ucb_bonuses is not None else [0.0] * n_trajs
@@ -483,7 +527,37 @@ def compute_step_advantages(
     has_intrinsic = (float(pbrs_coef) > 0.0) or any(float(b) > 0.0 for b in ucb_list)
     proxy_val = float(step_cost_proxy) if step_cost_proxy is not None else 0.0
 
-    if uniform_returns:
+    rem_discounts_list = [
+        _compute_rem_discounts(traj, joule_lambda, step_cost_proxy=step_cost_proxy)
+        for traj in trajectories
+    ]
+
+    if decoupled_advantage:
+        # Accuracy component uses 1.0 on solved trajectories + flat fail/timeout penalty + intrinsic
+        step_returns = []
+        extrinsic_returns = []
+        for traj, r, corr, ub, fp, rems in zip(
+            trajectories, rewards, correct_flags, ucb_list, phi_list, rem_discounts_list
+        ):
+            n_s = len(traj)
+            base_acc = 1.0 if corr else float(r)
+            is_to = (not corr) and (r <= -0.20)
+            ext_vec = [base_acc] * n_s
+            ret_vec = list(ext_vec)
+            if not is_to:
+                ucb_val = max(0.0, float(ub))
+                pbrs_val = max(0.0, float(pbrs_coef))
+                phi_final = 1.0 if corr else float(fp)
+                for t in range(n_s):
+                    if ucb_val > 0.0:
+                        ret_vec[t] += ucb_val
+                    if pbrs_val > 0.0:
+                        phi_t = float(traj[t].get("evidence_phi", 0.0))
+                        disc_t = rems[0] if uniform_returns else rems[t]
+                        ret_vec[t] += pbrs_val * (disc_t * phi_final - phi_t)
+            step_returns.append(ret_vec)
+            extrinsic_returns.append(ext_vec)
+    elif uniform_returns:
         step_returns = []
         extrinsic_returns = []
         for traj, r, corr, ub, fp in zip(trajectories, rewards, correct_flags, ucb_list, phi_list):
@@ -539,7 +613,7 @@ def compute_step_advantages(
     step_advantages = [[0.0] * len(traj) for traj in trajectories]
     any_nonzero = False
 
-    if uniform_returns:
+    if uniform_returns and not decoupled_advantage:
         non_to_intrs = [
             step_returns[i][0] - extrinsic_returns[i][0]
             for i in active_indices
@@ -558,6 +632,8 @@ def compute_step_advantages(
             if abs(adv) >= 1e-8:
                 any_nonzero = True
     else:
+        safe_floor = max(1e-6, float(eff_std_floor))
+        eff_w = float(eff_adv_weight)
         for t in range(max_len):
             cohort_vals = []
             non_to_intrs_t = []
@@ -578,6 +654,27 @@ def compute_step_advantages(
 
             mean_non_to_intr_t = (sum(non_to_intrs_t) / len(non_to_intrs_t)) if non_to_intrs_t else 0.0
 
+            # Conditioned energy-efficiency stats over solved peers only (GDPO decoupled mode)
+            eff_mean_t = 0.0
+            eff_denom_t = safe_floor
+            has_eff_t = False
+            if decoupled_advantage and eff_w > 0.0:
+                eff_cohort = []
+                for i in active_indices:
+                    if not correct_flags[i]:
+                        continue
+                    if uniform_returns:
+                        eff_cohort.append(rem_discounts_list[i][0])
+                    elif t < len(trajectories[i]):
+                        eff_cohort.append(rem_discounts_list[i][t])
+                    else:
+                        eff_cohort.append(1.0)
+                if len(eff_cohort) >= 2:
+                    eff_mean_t = sum(eff_cohort) / len(eff_cohort)
+                    eff_var_t = sum((v - eff_mean_t) ** 2 for v in eff_cohort) / len(eff_cohort)
+                    eff_denom_t = max(math.sqrt(eff_var_t), safe_floor)
+                    has_eff_t = True
+
             for i in active_indices:
                 if t < len(trajectories[i]):
                     adv = step_returns[i][t] - baseline_t
@@ -587,6 +684,9 @@ def compute_step_advantages(
                         else:
                             intr_it = step_returns[i][t] - extrinsic_returns[i][t]
                             adv = min(adv, max(0.0, intr_it - mean_non_to_intr_t))
+                    if has_eff_t and correct_flags[i]:
+                        e_it = rem_discounts_list[i][0] if uniform_returns else rem_discounts_list[i][t]
+                        adv += eff_w * (e_it - eff_mean_t) / eff_denom_t
                     step_advantages[i][t] = adv
                     if abs(adv) >= 1e-8:
                         any_nonzero = True
@@ -864,11 +964,15 @@ def grpo_loss(
     pbrs_coef: float = 0.0,
     final_evidence_phis: Optional[List[float]] = None,
     step_cost_proxy: Optional[float] = None,
+    decoupled_advantage: bool = False,
+    eff_adv_weight: float = 0.30,
+    eff_std_floor: float = 0.05,
 ) -> Tuple[float, float, bool]:
     """
     Computes clipped Dr. GRPO / DAPO policy-gradient loss with optional categorical KL,
-    always-on Shannon entropy regularization, annealed tool-signature UCB novelty, and
-    Ng et al. (1999) potential-based evidence-gain shaping (PBRS).
+    always-on Shannon entropy regularization, annealed tool-signature UCB novelty,
+    Ng et al. (1999) potential-based evidence-gain shaping (PBRS), and optional
+    GDPO decoupled accuracy/energy advantage normalization.
     """
     step_advantages, all_passed = compute_step_advantages(
         trajectories=trajectories,
@@ -881,6 +985,9 @@ def grpo_loss(
         pbrs_coef=pbrs_coef,
         final_evidence_phis=final_evidence_phis,
         step_cost_proxy=step_cost_proxy,
+        decoupled_advantage=decoupled_advantage,
+        eff_adv_weight=eff_adv_weight,
+        eff_std_floor=eff_std_floor,
     )
     if step_advantages is None:
         if metrics_out is not None:
@@ -1262,17 +1369,24 @@ def run_grpo_training_loop(
     ucb_window = int(getattr(args, "ucb_window", 256))
     ucb_anneal_steps = int(getattr(args, "ucb_anneal_steps", 1500))
     pbrs_coef = float(getattr(args, "pbrs_coef", 0.0))
+    pbrs_anneal_steps = int(getattr(args, "pbrs_anneal_steps", 0))
+    decoupled_adv = bool(getattr(args, "decoupled_advantage", False))
+    eff_adv_weight = float(getattr(args, "eff_adv_weight", 0.30))
+    eff_std_floor = float(getattr(args, "eff_std_floor", 0.05))
     step_cost_proxy_raw = float(getattr(args, "step_cost_proxy", 0.0) or 0.0)
     step_cost_proxy = step_cost_proxy_raw if step_cost_proxy_raw > 0.0 else None
     ucb_tracker = ToolSignatureUCB(window=ucb_window) if ucb_coef > 0.0 else None
     logger.info(
-        "Beginning GRPO training (%s | action_head=%s | kv_cache=%s | action_mask=%s | force_traj=%s | "
+        "Beginning GRPO training (%s | action_head=%s(bias=%s) | kv_cache=%s | action_mask=%s | force_traj=%s | "
         "temp=%.2f | B=%d | G=%d | accum=%d | clip=[%.2f,%.2f] | kl=%.4f | ent=%.4f | "
-        "ucb=%.4f(win=%d,ann=%d) | pbrs=%.4f | step_proxy=%s) across steps %d..%d...",
-        reference_mode, action_head is not None, use_kv_cache, args.use_action_mask,
+        "ucb=%.4f(win=%d,ann=%d) | pbrs=%.4f(ann=%d) | decoupled_adv=%s(w=%.2f,fl=%.3f) | step_proxy=%s) across steps %d..%d...",
+        reference_mode, action_head is not None,
+        (action_head.bias is not None) if action_head is not None else False,
+        use_kv_cache, args.use_action_mask,
         not args.no_force_trajectory, rollout_temp, batch_size, num_gens, args.gradient_accum,
         float(args.clip_eps), float(clip_eps_high if clip_eps_high is not None else args.clip_eps),
-        float(args.kl_coef), ent_coef, ucb_coef, ucb_window, ucb_anneal_steps, pbrs_coef,
+        float(args.kl_coef), ent_coef, ucb_coef, ucb_window, ucb_anneal_steps,
+        pbrs_coef, pbrs_anneal_steps, decoupled_adv, eff_adv_weight, eff_std_floor,
         f"{step_cost_proxy:.1f}" if step_cost_proxy is not None else "off(physical_J)",
         args.start_step, args.total_steps,
     )
@@ -1316,6 +1430,7 @@ def run_grpo_training_loop(
                         else None
                     )
 
+            cur_pbrs_coef = effective_pbrs_coef(step, pbrs_coef, pbrs_anneal_steps)
             lockstep_trajs, lockstep_final_states, lockstep_format_valid = rollout_batch_parallel(
                 model,
                 tokenizer,
@@ -1328,7 +1443,7 @@ def run_grpo_training_loop(
                 use_action_mask=args.use_action_mask,
                 use_kv_cache=use_kv_cache,
                 action_head=action_head,
-                ground_truths=lockstep_gts if pbrs_coef > 0.0 else None,
+                ground_truths=lockstep_gts if cur_pbrs_coef > 0.0 else None,
             )
 
             for sample_idx, (question, ground_truth, dataset) in enumerate(lockstep_samples):
@@ -1356,7 +1471,7 @@ def run_grpo_training_loop(
                         step_cost_proxy=step_cost_proxy,
                         num_steps=len(traj),
                     )
-                    ev_phi = compute_evidence_potential(final_state, ground_truth) if pbrs_coef > 0.0 else 0.0
+                    ev_phi = compute_evidence_potential(final_state, ground_truth) if cur_pbrs_coef > 0.0 else 0.0
                     rewards.append(r)
                     correct_flags.append(is_correct)
                     final_evidence_phis.append(ev_phi)
@@ -1412,9 +1527,12 @@ def run_grpo_training_loop(
                     action_head=action_head,
                     metrics_out=loss_metrics,
                     ucb_bonuses=ucb_bonuses,
-                    pbrs_coef=pbrs_coef,
+                    pbrs_coef=cur_pbrs_coef,
                     final_evidence_phis=final_evidence_phis,
                     step_cost_proxy=step_cost_proxy,
+                    decoupled_advantage=decoupled_adv,
+                    eff_adv_weight=eff_adv_weight,
+                    eff_std_floor=eff_std_floor,
                 )
                 if had_backward:
                     active_groups_in_window += 1
@@ -1464,6 +1582,7 @@ def run_grpo_training_loop(
                 "train/kl": avg_kl,
                 "train/entropy": avg_ent,
                 "train/ucb_bonus_mean": mean_ucb,
+                "train/pbrs_coef_eff": cur_pbrs_coef,
                 "train/pbrs_evidence_hit": mean_ev_hit,
                 "train/lr": current_lr,
                 "metrics/accuracy": mean_acc,
