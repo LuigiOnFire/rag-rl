@@ -471,14 +471,17 @@ def rollout_supervised_crag_cascade(
     t_low: float = DEFAULT_CRAG_T_LOW,
     t_high: float = DEFAULT_CRAG_T_HIGH,
     abstention_fallback: bool = True,
+    crag_escalation_mode: str = "ircot",
 ) -> Tuple[List[int], GreenState, bool]:
     """
     Supervised 1.5B Retrieval-Sufficiency Cascade (CRAG-style, Yan et al. 2024):
       1. Execute sparse lexical retrieval [2] RET_KEY.
       2. Run single-forward-pass calibrated 1.5B sufficiency classifier (~12-18 J) under live CodeCarbon:
-         - p >= t_high        (CORRECT):   [1] GEN_LLM (escalate to [4 -> 3 -> 1] only if abstains).
+         - p >= t_high        (CORRECT):   [1] GEN_LLM (escalate on abstention).
          - t_low <= p < t_high (AMBIGUOUS): [3 -> 1] corrective dense retrieval + LLM synthesis.
-         - p < t_low          (INCORRECT): [4 -> 3 -> 1] full iterative multi-hop reasoning + dense retrieval.
+         - p < t_low          (INCORRECT):
+             * crag_escalation_mode == "ircot":      [4 -> 3 -> 1] iterative multi-hop reasoning + dense retrieval.
+             * crag_escalation_mode == "hybrid_231": [3 -> 1] RL-discovered skip-reasoning hybrid ([2 -> 3 -> 1]).
     """
     model.eval()
     evaluator_head.eval()
@@ -535,13 +538,19 @@ def rollout_supervised_crag_cascade(
     state["crag_grade"] = grade
     state["crag_prob"] = float(p_suff)
 
+    escalation_seq = (
+        (actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM)
+        if crag_escalation_mode == "hybrid_231"
+        else (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM)
+    )
+
     if grade == "CORRECT":
         if not _exec(actions.ACTION_GEN_LLM):
             return action_ids, state, format_valid
         if abstention_fallback and is_abstention(str(state.get("answer") or "")):
             state["status"] = "ACTIVE"
             state["answer"] = None
-            for aid in (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+            for aid in escalation_seq:
                 if not _exec(aid):
                     break
                 if state.get("status") in ("SOLVED", "FAILED"):
@@ -553,7 +562,7 @@ def rollout_supervised_crag_cascade(
             if state.get("status") in ("SOLVED", "FAILED"):
                 break
     else:
-        for aid in (actions.ACTION_RSN_SLM, actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM):
+        for aid in escalation_seq:
             if not _exec(aid):
                 break
             if state.get("status") in ("SOLVED", "FAILED"):
@@ -722,6 +731,7 @@ def evaluate_policy(
     crag_head: Optional[torch.nn.Module] = None,
     crag_t_low: float = DEFAULT_CRAG_T_LOW,
     crag_t_high: float = DEFAULT_CRAG_T_HIGH,
+    crag_escalation_mode: str = "ircot",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if model is not None and adapter_name is not None:
         model.set_adapter(adapter_name)
@@ -776,6 +786,7 @@ def evaluate_policy(
                 t_low=crag_t_low,
                 t_high=crag_t_high,
                 abstention_fallback=True,
+                crag_escalation_mode=crag_escalation_mode,
             )
         else:
             action_ids, final_state, format_valid = rollout_greedy(
@@ -1100,6 +1111,14 @@ def main():
     )
     parser.add_argument("--crag-t-low", "--crag_t_low", dest="crag_t_low", type=float, default=None, help="Optional override for supervised CRAG lower threshold")
     parser.add_argument("--crag-t-high", "--crag_t_high", dest="crag_t_high", type=float, default=None, help="Optional override for supervised CRAG upper threshold")
+    parser.add_argument(
+        "--crag-escalation-mode",
+        "--crag_escalation_mode",
+        dest="crag_escalation_mode",
+        choices=["ircot", "hybrid_231"],
+        default="ircot",
+        help="Escalation branch for supervised CRAG INCORRECT verdicts: 'ircot' ([2->4->3->1]) or 'hybrid_231' (RL-discovered [2->3->1]).",
+    )
     args = parser.parse_args()
 
     def _detect_checkpoint_base_model(path: str, fallback: str) -> str:
@@ -1389,7 +1408,8 @@ def main():
                     t_low = args.crag_t_low if args.crag_t_low is not None else float(crag_meta.get("t_low", DEFAULT_CRAG_T_LOW))
                     t_high = args.crag_t_high if args.crag_t_high is not None else float(crag_meta.get("t_high", DEFAULT_CRAG_T_HIGH))
 
-                    sup_crag_label = f"Supervised 1.5B Cascade (CRAG-Style, {t_low:.2f}/{t_high:.2f})"
+                    mode_tag = "CRAG->[2->3->1]" if args.crag_escalation_mode == "hybrid_231" else "CRAG-Style"
+                    sup_crag_label = f"Supervised 1.5B Cascade ({mode_tag}, {t_low:.2f}/{t_high:.2f})"
                     logger.info("=== [%s] Evaluating %s ===", ds, sup_crag_label)
                     res_scrag, rec_scrag = evaluate_policy(
                         dataset=ds,
@@ -1404,6 +1424,7 @@ def main():
                         crag_head=crag_head,
                         crag_t_low=t_low,
                         crag_t_high=t_high,
+                        crag_escalation_mode=args.crag_escalation_mode,
                     )
                     all_summaries.append(res_scrag)
                     all_per_query[f"{ds}::{sup_crag_label}"] = rec_scrag

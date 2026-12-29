@@ -1588,6 +1588,24 @@ class TestPipelineScripts(unittest.TestCase):
             )
         self.assertEqual(aids, [2, 4, 3, 1])
 
+        # Hybrid-231 escalation mode skips RSN_SLM (4) on INCORRECT verdicts -> [2, 3, 1]
+        with mock.patch.object(eval06, "predict_crag_sufficiency", return_value=("INCORRECT", 0.12)):
+            aids_h, fin_h, ok_h = eval06.rollout_supervised_crag_cascade(
+                dummy_m, dummy_h, None, _DummyEvalEngine("Paris"), init_st, torch.device("cpu"),
+                crag_escalation_mode="hybrid_231",
+            )
+        self.assertTrue(ok_h)
+        self.assertEqual(aids_h, [2, 3, 1])
+
+        # Verify WaterfallOracle includes RL-discovered [2,3,1]/[3,2,1], IRCoT, and lean Decompose
+        from src.agent import actions as act_mod
+        from src.oracle.search import WaterfallOracle
+        self.assertIn([act_mod.ACTION_RET_KEY, act_mod.ACTION_RET_VEC, act_mod.ACTION_GEN_LLM], WaterfallOracle.STRATEGIES)
+        self.assertIn([act_mod.ACTION_RET_VEC, act_mod.ACTION_RET_KEY, act_mod.ACTION_GEN_LLM], WaterfallOracle.STRATEGIES)
+        self.assertIn([act_mod.ACTION_RET_KEY, act_mod.ACTION_RSN_SLM, act_mod.ACTION_RET_VEC, act_mod.ACTION_GEN_LLM], WaterfallOracle.STRATEGIES)
+        self.assertIn([act_mod.ACTION_DEC_LLM, (act_mod.ACTION_RET_VEC, act_mod.ACTION_GEN_LLM), act_mod.ACTION_GEN_LLM], WaterfallOracle.STRATEGIES)
+        ast.parse((REPO_ROOT / "scripts/02_generate.py").read_text(encoding="utf-8"))
+
         # Verify static Fixed [3 -> 2 -> 1] (GRPO-Zero discovered workflow) rollout
         aids_321, fin_321, ok_321 = eval06.rollout_fixed_policy("fixed_3_2_1", _DummyEvalEngine("Paris"), init_st)
         self.assertTrue(ok_321)

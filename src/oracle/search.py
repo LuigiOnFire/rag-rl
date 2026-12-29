@@ -290,8 +290,8 @@ class WaterfallOracle(OracleInterface):
     step by step through a predefined sequence of actions until we reach a solution 
     or exhaust our options.
     """
-    def __init__(self, retriever: EphemeralRetriever):
-        self.engine = GreenEngine(retriever=retriever)
+    def __init__(self, retriever: EphemeralRetriever, offline_energy: bool = False):
+        self.engine = GreenEngine(retriever=retriever, offline_energy=offline_energy)
         self.judge = SoftJudge()
 
     def solve(self, start_state_params: GreenState, ground_truth: str, max_depth=10) -> Tuple[Optional[GreenState], Dict[str, Any]]:
@@ -470,7 +470,7 @@ class WaterfallOracle(OracleInterface):
         ],
 
         # -------------------------------------------------------------------------
-        # Route 3: Vector Search -> LLM (~1,962 J)
+        # Route 3: Vector Search -> LLM
         # Covers: ACTION_RET_VEC (3)
         # -------------------------------------------------------------------------
         [
@@ -479,7 +479,27 @@ class WaterfallOracle(OracleInterface):
         ],
 
         # -------------------------------------------------------------------------
-        # Route 4: SLM Reason -> Vector Search -> LLM (~2,193 J)
+        # Route 3b: RL-Discovered Skip-Reasoning Hybrid (Keyword -> Vector -> LLM)
+        # Starts cheap (BM25 48 J), fuses dense evidence without RSN_SLM hop
+        # -------------------------------------------------------------------------
+        [
+            actions.ACTION_RET_KEY,
+            actions.ACTION_RET_VEC,
+            actions.ACTION_GEN_LLM,
+        ],
+
+        # -------------------------------------------------------------------------
+        # Route 3c: GRPO-Zero Discovered Hybrid (Vector -> Keyword -> LLM)
+        # Dense-first semantic hit followed by context-conditioned BM25 lookup
+        # -------------------------------------------------------------------------
+        [
+            actions.ACTION_RET_VEC,
+            actions.ACTION_RET_KEY,
+            actions.ACTION_GEN_LLM,
+        ],
+
+        # -------------------------------------------------------------------------
+        # Route 4: SLM Reason -> Vector Search -> LLM
         # Covers: ACTION_RSN_SLM (4)
         # -------------------------------------------------------------------------
         [
@@ -489,7 +509,7 @@ class WaterfallOracle(OracleInterface):
         ],
 
         # -------------------------------------------------------------------------
-        # Route 4b: Single-Hop IRCoT (Keyword -> SLM Reason -> Vector -> LLM, ~2,732 J)
+        # Route 4b: Single-Hop IRCoT (Keyword -> SLM Reason -> Vector -> LLM)
         # Teaches post-retrieval reasoning recovery after initial keyword search
         # -------------------------------------------------------------------------
         [
@@ -500,7 +520,7 @@ class WaterfallOracle(OracleInterface):
         ],
 
         # -------------------------------------------------------------------------
-        # Route 4c: Multi-Hop IRCoT (Keyword -> SLM Reason -> Vector -> SLM Reason -> Keyword -> LLM, ~3,914 J)
+        # Route 4c: Multi-Hop IRCoT (Keyword -> SLM Reason -> Vector -> SLM Reason -> Keyword -> LLM)
         # Interleaved multi-hop retrieve-reason chain without heavy decomposition
         # -------------------------------------------------------------------------
         [
@@ -513,35 +533,22 @@ class WaterfallOracle(OracleInterface):
         ],
 
         # -------------------------------------------------------------------------
-        # Route 4d: Strategic Multi-Hop IRCoT (Keyword -> LLM Reason -> Vector -> SLM Reason -> Vector -> LLM, ~6,066 J)
-        # Deep bridge-entity reasoning + iterative dense hops before synthesis
-        # -------------------------------------------------------------------------
-        [
-            actions.ACTION_RET_KEY,
-            actions.ACTION_RSN_LLM,
-            actions.ACTION_RET_VEC,
-            actions.ACTION_RSN_SLM,
-            actions.ACTION_RET_VEC,
-            actions.ACTION_GEN_LLM,
-        ],
-
-        # -------------------------------------------------------------------------
-        # Route 5: Decompose -> Sub-retrieval w/ LLM Reason & Sub-Answer (~9,185 J)
-        # Covers: ACTION_DEC_LLM (6) and ACTION_RSN_LLM (5)
+        # Route 5: Lean Tier-1 Decomposition (Decompose -> [RET_VEC, GEN_LLM] per sub-task -> Final LLM)
+        # Covers: ACTION_DEC_LLM (6) at ~1,505 J (4.5x leaner than legacy RSN_LLM subquery loop)
         # -------------------------------------------------------------------------
         [
             actions.ACTION_DEC_LLM,
-            (actions.ACTION_RET_VEC, actions.ACTION_RSN_LLM, actions.ACTION_GEN_LLM),
+            (actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM),
             actions.ACTION_GEN_LLM,
         ],
 
         # -------------------------------------------------------------------------
-        # Route 6: Heavy Joint Reason & Decompose -> Full Loop (~9,586 J)
+        # Route 6: Joint Reason & Decompose -> Lean Sub-task Loop
         # Covers: ACTION_DEC_RSN (7)
         # -------------------------------------------------------------------------
         [
             actions.ACTION_DEC_RSN,
-            (actions.ACTION_RET_VEC, actions.ACTION_RSN_LLM, actions.ACTION_GEN_LLM),
+            (actions.ACTION_RET_VEC, actions.ACTION_GEN_LLM),
             actions.ACTION_GEN_LLM,
         ],
     ]
