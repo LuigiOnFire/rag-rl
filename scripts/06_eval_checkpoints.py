@@ -1025,14 +1025,14 @@ def main():
     parser.add_argument(
         "--datasets",
         nargs="+",
-        choices=["hotpot", "squad", "nq"],
+        choices=["hotpot", "squad", "nq", "triviaqa", "popqa", "twowiki", "musique"],
         default=None,
-        help="One or more datasets to evaluate on (e.g., --datasets hotpot squad nq)",
+        help="One or more datasets to evaluate on (e.g., --datasets hotpot nq triviaqa popqa twowiki musique)",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        choices=["hotpot", "squad", "nq"],
+        choices=["hotpot", "squad", "nq", "triviaqa", "popqa", "twowiki", "musique"],
         default="hotpot",
         help="Single dataset alias (kept for backwards compatibility)",
     )

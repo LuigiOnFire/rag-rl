@@ -402,9 +402,16 @@ class GreenEngine:
 
 
 def corpus_type_for_dataset(dataset: Optional[str]) -> str:
-    """Canonical retrieval corpus mapping: HotpotQA -> fullwiki, SQuAD/NQ -> squad_wiki (DPR)."""
+    """Canonical retrieval corpus mapping: HotpotQA -> fullwiki; DPR/open-domain & multi-hop -> squad_wiki (21M DPR Wiki)."""
     ds_key = (dataset or "hotpot").lower().strip().replace("-", "_").replace(" ", "_")
-    if ds_key in ("squad", "squad_v1", "squad_v2", "nq", "nq_open", "natural_questions"):
+    if ds_key in (
+        "squad", "squad_v1", "squad_v2",
+        "nq", "nq_open", "natural_questions",
+        "triviaqa", "trivia_qa",
+        "popqa", "pop_qa",
+        "twowiki", "2wiki", "2wikimultihopqa",
+        "musique", "musique_ans",
+    ):
         return "squad_wiki"
     return "fullwiki"
 

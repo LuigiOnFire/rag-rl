@@ -69,6 +69,11 @@ _DATASET_ALIASES = {
     "nq_open": "nq",
     "squad_v1": "squad",
     "squad_v2": "squad",
+    "trivia_qa": "triviaqa",
+    "pop_qa": "popqa",
+    "2wiki": "twowiki",
+    "2wikimultihopqa": "twowiki",
+    "musique_ans": "musique",
 }
 
 _CACHE: Dict[str, object] = {

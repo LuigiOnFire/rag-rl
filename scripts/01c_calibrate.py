@@ -15,7 +15,7 @@ def main():
     parser.add_argument(
         "--datasets",
         nargs="+",
-        choices=["hotpot", "squad", "nq"],
+        choices=["hotpot", "squad", "nq", "triviaqa", "popqa", "twowiki", "musique"],
         default=["hotpot", "squad", "nq"],
         help="Datasets to calibrate (default: hotpot squad nq).",
     )

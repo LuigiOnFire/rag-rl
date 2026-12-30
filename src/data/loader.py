@@ -7,6 +7,8 @@ from .musique import MusiqueStreamer
 from .twowiki import TwoWikiStreamer
 from .squad import SQuADStreamer
 from .nq import NQStreamer
+from .triviaqa import TriviaQAStreamer
+from .popqa import PopQAStreamer
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +18,9 @@ DATASET_REGISTRY = {
     "musique": MusiqueStreamer,
     "twowiki": TwoWikiStreamer,
     "squad": SQuADStreamer,
-    "nq": NQStreamer
+    "nq": NQStreamer,
+    "triviaqa": TriviaQAStreamer,
+    "popqa": PopQAStreamer,
 }
 
 class MixedStreamer:

@@ -1686,6 +1686,194 @@ class TestPipelineScripts(unittest.TestCase):
         ):
             ast.parse((REPO_ROOT / script_rel).read_text(encoding="utf-8"))
 
+    def test_heterogeneous_dataset_loaders_and_corpus_mapping(self):
+        import ast
+        from unittest.mock import patch
+        from src.data.loader import DATASET_REGISTRY
+        from src.data.twowiki import TwoWikiStreamer
+        from src.data.musique import MusiqueStreamer
+        from src.data.triviaqa import TriviaQAStreamer
+        from src.data.popqa import PopQAStreamer
+        from src.env.engine import corpus_type_for_dataset
+        from src.env.cost_table import normalize_dataset_key
+
+        # 1. Registry & canonical corpus routing
+        for ds_name in ("hotpot", "squad", "nq", "triviaqa", "popqa", "twowiki", "musique"):
+            self.assertIn(ds_name, DATASET_REGISTRY)
+        self.assertEqual(corpus_type_for_dataset("hotpot"), "fullwiki")
+        for dpr_ds in ("squad", "nq", "triviaqa", "popqa", "twowiki", "musique", "2WikiMultihopQA", "musique_ans"):
+            self.assertEqual(corpus_type_for_dataset(dpr_ds), "squad_wiki")
+        self.assertEqual(normalize_dataset_key("2WikiMultihopQA"), "twowiki")
+        self.assertEqual(normalize_dataset_key("trivia_qa"), "triviaqa")
+        self.assertEqual(normalize_dataset_key("pop_qa"), "popqa")
+        self.assertEqual(normalize_dataset_key("musique_ans"), "musique")
+
+        # Tiny mock HF Dataset supporting column_names, filter, add_column, select, shuffle, len, iter
+        class _FakeHFDataset:
+            def __init__(self, rows):
+                self._rows = [dict(r) for r in rows]
+
+            @property
+            def column_names(self):
+                return list(self._rows[0].keys()) if self._rows else []
+
+            def __len__(self):
+                return len(self._rows)
+
+            def __iter__(self):
+                return iter(self._rows)
+
+            def filter(self, fn):
+                return _FakeHFDataset([r for r in self._rows if fn(r)])
+
+            def add_column(self, name, vals):
+                new_rows = []
+                for r, v in zip(self._rows, vals):
+                    nr = dict(r)
+                    nr[name] = v
+                    new_rows.append(nr)
+                return _FakeHFDataset(new_rows)
+
+            def select(self, indices):
+                return _FakeHFDataset([self._rows[i] for i in indices])
+
+            def shuffle(self, seed=None):
+                return _FakeHFDataset(list(reversed(self._rows)))
+
+        # 2. TwoWikiStreamer: fullwiki vs distractor, dict & list schemas
+        tw_rows = [
+            {
+                "id": "tw_1",
+                "question": "Who is the mother of the director of Polish-Russian War?",
+                "answer": "Małgorzata Braunek",
+                "type": "compositional",
+                "supporting_facts": {"title": ["Polish-Russian War (film)", "Xawery Żuławski"], "sent_id": [1, 2]},
+                "context": {
+                    "title": ["Polish-Russian War (film)", "Xawery Żuławski"],
+                    "sentences": [["Directed by Xawery Żuławski."], ["His mother is Małgorzata Braunek."]],
+                },
+            },
+            {
+                "_id": "tw_2",
+                "question": "Compare A and B",
+                "answer": "A",
+                "type": "comparison",
+                "supporting_facts": [["Title A", 0]],
+                "context": [["Title A", ["Sentence A."]]],
+            },
+        ]
+        with patch("src.data.twowiki.load_dataset", return_value=_FakeHFDataset(tw_rows)):
+            s_fw = TwoWikiStreamer(setting="fullwiki", split="validation")
+            items_fw = list(s_fw.stream())
+            self.assertEqual(len(items_fw), 2)
+            self.assertEqual(items_fw[0]["id"], "tw_1")
+            self.assertEqual(items_fw[0]["corpus"], [])
+            self.assertEqual(items_fw[0]["gold_titles"], ["Polish-Russian War (film)", "Xawery Żuławski"])
+            self.assertEqual(items_fw[0]["question_type"], "compositional")
+            self.assertEqual(items_fw[1]["gold_titles"], ["Title A"])
+
+            s_dist = TwoWikiStreamer(setting="distractor", split="validation")
+            items_dist = list(s_dist.stream())
+            self.assertEqual(len(items_dist[0]["corpus"]), 2)
+            self.assertEqual(len(items_dist[1]["corpus"]), 1)
+
+        # 3. MusiqueStreamer: answerable filter, aliases, paragraph_support_idx -> gold_titles, hop_count
+        mq_rows = [
+            {
+                "id": "3hop1__10_20_30",
+                "question": "Who is the spouse of the Green performer?",
+                "answer": "Miquette Giraudy",
+                "answer_aliases": ["M. Giraudy", "Miquette Giraudy"],
+                "answerable": True,
+                "paragraphs": [
+                    {"idx": 0, "title": "Noise Doc", "paragraph_text": "Unrelated."},
+                    {"idx": 10, "title": "Green (album)", "paragraph_text": "Performed by Steve Hillage."},
+                    {"idx": 14, "title": "Steve Hillage", "paragraph_text": "Partner is Miquette Giraudy."},
+                ],
+                "question_decomposition": [
+                    {"id": 10, "question": "Green >> performer", "answer": "Steve Hillage", "paragraph_support_idx": 10},
+                    {"id": 20, "question": "#1 >> spouse", "answer": "Miquette Giraudy", "paragraph_support_idx": 14},
+                ],
+            },
+            {
+                "id": "2hop__unans",
+                "question": "Unanswerable question?",
+                "answer": "",
+                "answer_aliases": [],
+                "answerable": False,
+                "paragraphs": [],
+                "question_decomposition": [],
+            },
+        ]
+        with patch("src.data.musique.load_dataset", return_value=_FakeHFDataset(mq_rows)):
+            s_mq = MusiqueStreamer(setting="fullwiki", split="validation", answerable_only=True)
+            items_mq = list(s_mq.stream())
+            self.assertEqual(len(items_mq), 1)
+            self.assertEqual(items_mq[0]["answers"], ["Miquette Giraudy", "M. Giraudy"])
+            self.assertEqual(items_mq[0]["gold_titles"], ["Green (album)", "Steve Hillage"])
+            self.assertEqual(items_mq[0]["hop_count"], 3)
+            self.assertEqual(items_mq[0]["corpus"], [])
+
+        # 4. TriviaQAStreamer: nested answer dict aliases + matched_wiki_entity_name
+        tqa_rows = [
+            {
+                "question_id": "tc_2",
+                "question": "Who was the man behind The Chipmunks?",
+                "answer": {
+                    "value": "David Seville",
+                    "aliases": ["David Seville", "Ross Bagdasarian"],
+                    "normalized_aliases": ["david seville", "ross bagdasarian"],
+                    "matched_wiki_entity_name": "Ross Bagdasarian Sr.",
+                },
+            }
+        ]
+        with patch("src.data.triviaqa.load_dataset", return_value=_FakeHFDataset(tqa_rows)):
+            s_tqa = TriviaQAStreamer(split="validation")
+            items_tqa = list(s_tqa.stream())
+            self.assertEqual(len(items_tqa), 1)
+            self.assertEqual(items_tqa[0]["id"], "tc_2")
+            self.assertEqual(items_tqa[0]["answer"], "David Seville")
+            self.assertIn("Ross Bagdasarian", items_tqa[0]["answers"])
+            self.assertIn("Ross Bagdasarian Sr.", items_tqa[0]["answers"])
+
+        # 5. PopQAStreamer: JSON possible_answers parsing & leak-free disjoint train/validation split
+        pop_rows = [
+            {
+                "id": 100 + i,
+                "question": f"What is Entity {i}'s occupation?",
+                "obj": "politician",
+                "o_aliases": '["statesman"]',
+                "possible_answers": '["politician", "political leader"]',
+                "s_wiki_title": f"Entity {i}",
+                "s_pop": 100 * (i + 1),
+                "prop": "occupation",
+            }
+            for i in range(20)
+        ]
+        with patch("src.data.popqa.load_dataset", return_value=_FakeHFDataset(pop_rows)):
+            s_tr = PopQAStreamer(split="train")
+            s_va = PopQAStreamer(split="validation")
+            tr_items = list(s_tr.stream())
+            va_items = list(s_va.stream())
+            self.assertEqual(len(tr_items), 16)
+            self.assertEqual(len(va_items), 4)
+            self.assertTrue(set(x["id"] for x in tr_items).isdisjoint(set(x["id"] for x in va_items)))
+            self.assertEqual(va_items[0]["answers"], ["politician", "political leader", "statesman"])
+            self.assertEqual(va_items[0]["s_pop"], 100)
+            self.assertEqual(va_items[0]["gold_titles"], ["Entity 0"])
+
+        # 6. Syntax checks on modified scripts & loaders
+        for rel in (
+            "src/data/twowiki.py",
+            "src/data/musique.py",
+            "src/data/triviaqa.py",
+            "src/data/popqa.py",
+            "src/data/loader.py",
+            "scripts/01c_calibrate.py",
+            "scripts/06_eval_checkpoints.py",
+        ):
+            ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
+
 
 
 if __name__ == "__main__":
