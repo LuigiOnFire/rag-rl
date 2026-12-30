@@ -1862,14 +1862,47 @@ class TestPipelineScripts(unittest.TestCase):
             self.assertEqual(va_items[0]["s_pop"], 100)
             self.assertEqual(va_items[0]["gold_titles"], ["Entity 0"])
 
-        # 6. Syntax checks on modified scripts & loaders
+        # 6. Strategy-balanced SFT episode resampling & Adaptive-RAG 5-dataset complexity priors
+        import random as _rand
+        from src.train.dataset import balance_episodes_by_strategy
+        from src.baselines.adaptive_rag import DATASET_COMPLEXITY_PRIOR
+
+        self.assertEqual(DATASET_COMPLEXITY_PRIOR["triviaqa"], 1)
+        self.assertEqual(DATASET_COMPLEXITY_PRIOR["popqa"], 1)
+        self.assertEqual(DATASET_COMPLEXITY_PRIOR["twowiki"], 2)
+
+        fake_eps = (
+            [{"dataset": "triviaqa", "strategy": "[2, 0]", "steps": [{"action_id": 2}, {"action_id": 0}]} for _ in range(100)]
+            + [{"dataset": "nq", "strategy": "[2, 0]", "steps": [{"action_id": 2}, {"action_id": 0}]} for _ in range(100)]
+            + [{"dataset": "hotpot", "strategy": "[2, 3, 1]", "steps": [{"action_id": 2}, {"action_id": 3}, {"action_id": 1}]} for _ in range(10)]
+            + [{"dataset": "twowiki", "strategy": "[2, 4, 3, 1]", "steps": [{"action_id": 2}, {"action_id": 4}, {"action_id": 3}, {"action_id": 1}]} for _ in range(40)]
+        )
+        bal = balance_episodes_by_strategy(
+            fake_eps, max_per_strategy=50, min_per_strategy=40, max_repeat_factor=3, rng=_rand.Random(42)
+        )
+        by_s = {}
+        for ep in bal:
+            by_s[ep["strategy"]] = by_s.get(ep["strategy"], 0) + 1
+        self.assertEqual(by_s["[2, 0]"], 50)
+        # Stratified downsample keeps both triviaqa and nq balanced (25 each)
+        ds_20 = [ep["dataset"] for ep in bal if ep["strategy"] == "[2, 0]"]
+        self.assertEqual(ds_20.count("triviaqa"), 25)
+        self.assertEqual(ds_20.count("nq"), 25)
+        # Rare [2, 3, 1] upsampled up to 3x cap (10 -> 30, not 40)
+        self.assertEqual(by_s["[2, 3, 1]"], 30)
+        self.assertEqual(by_s["[2, 4, 3, 1]"], 40)
+
+        # 7. Syntax checks on modified scripts & loaders
         for rel in (
             "src/data/twowiki.py",
             "src/data/musique.py",
             "src/data/triviaqa.py",
             "src/data/popqa.py",
             "src/data/loader.py",
+            "src/train/dataset.py",
+            "src/baselines/adaptive_rag.py",
             "scripts/01c_calibrate.py",
+            "scripts/03_train_sft.py",
             "scripts/06_eval_checkpoints.py",
         ):
             ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))

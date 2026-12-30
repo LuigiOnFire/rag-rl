@@ -32,9 +32,12 @@ ADAPTIVE_TIER_NAMES: Dict[int, str] = {
 DATASET_COMPLEXITY_PRIOR: Dict[str, int] = {
     "squad": 1,
     "nq": 1,
+    "triviaqa": 1,
+    "popqa": 1,
     "hotpot": 2,
     "musique": 2,
     "2wiki": 2,
+    "twowiki": 2,
 }
 
 

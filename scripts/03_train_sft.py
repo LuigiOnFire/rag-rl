@@ -177,6 +177,18 @@ def main():
     parser.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (default: 4).")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="SFT learning rate (default: 2e-4).")
     parser.add_argument("--seed", type=int, default=DATASET_SEED, help="Dataset oversampling seed (default: 42).")
+    parser.add_argument(
+        "--max-episodes-per-strategy",
+        type=int,
+        default=None,
+        help="Optional cap on episodes per Oracle strategy (dataset-stratified) to prevent [2->0] SFT collapse.",
+    )
+    parser.add_argument(
+        "--min-episodes-per-strategy",
+        type=int,
+        default=None,
+        help="Optional floor to mildly upsample rare winning strategies (capped at 3x repetition).",
+    )
     args = parser.parse_args()
 
     logger.info("Loading Tokenizer for %s...", args.base_model)
@@ -206,6 +218,8 @@ def main():
     oversample_config = {
         "complex_action_ids": COMPLEX_ACTION_IDS,
         "complex_multiplier": COMPLEX_ACTION_MULTIPLIER,
+        "max_episodes_per_strategy": args.max_episodes_per_strategy,
+        "min_episodes_per_strategy": args.min_episodes_per_strategy,
     }
     rng = random.Random(args.seed)
     dataset = load_and_clean_dataset(jsonl_files, tokenizer, oversample_config, rng)
